@@ -99,6 +99,48 @@ impl Shared {
 }
 
 impl Peripheral {
+    /// Read a characteristic only if CoreBluetooth discovered exactly one instance of
+    /// the service UUID and exactly one instance of the characteristic UUID in that service.
+    ///
+    /// Call [`api::Peripheral::discover_services`] on the current connection first,
+    /// and again if services are invalidated. Returns an error if current native
+    /// discovery cannot establish that the characteristic is unique and readable.
+    /// Unlike [`api::Peripheral::read`], this does not silently choose among duplicates.
+    pub async fn read_unique_characteristic(
+        &self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+    ) -> Result<Vec<u8>> {
+        self.read_characteristic(service_uuid, characteristic_uuid, true)
+            .await
+    }
+
+    async fn read_characteristic(
+        &self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+        require_unique: bool,
+    ) -> Result<Vec<u8>> {
+        let fut = CoreBluetoothReplyFuture::default();
+        self.shared
+            .message_sender
+            .to_owned()
+            .send(CoreBluetoothMessage::ReadValue {
+                peripheral_uuid: self.shared.uuid,
+                service_uuid,
+                characteristic_uuid,
+                require_unique,
+                future: fut.get_state_clone(),
+            })
+            .await?;
+        match fut.await {
+            CoreBluetoothReply::ReadResult(chars) => Ok(chars),
+            CoreBluetoothReply::NotConnected => Err(Error::NotConnected),
+            CoreBluetoothReply::Err(msg) => Err(Error::RuntimeError(msg)),
+            _ => panic!("Shouldn't get anything but read result!"),
+        }
+    }
+
     // This calls tokio::task::spawn, so it must be called from the context of a Tokio Runtime.
     pub(crate) fn new(
         uuid: Uuid,
@@ -1106,24 +1148,8 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
-        let fut = CoreBluetoothReplyFuture::default();
-        self.shared
-            .message_sender
-            .to_owned()
-            .send(CoreBluetoothMessage::ReadValue {
-                peripheral_uuid: self.shared.uuid,
-                service_uuid: characteristic.service_uuid,
-                characteristic_uuid: characteristic.uuid,
-                future: fut.get_state_clone(),
-            })
-            .await?;
-        match fut.await {
-            CoreBluetoothReply::ReadResult(chars) => Ok(chars),
-            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
-            _ => {
-                panic!("Shouldn't get anything but read result!");
-            }
-        }
+        self.read_characteristic(characteristic.service_uuid, characteristic.uuid, false)
+            .await
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {
