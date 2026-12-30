@@ -45,7 +45,10 @@ use std::{
     future::Future,
     ops::Deref,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
 use tokio::runtime;
@@ -675,6 +678,30 @@ impl PeripheralInternal {
         was_cancelling && self.start_deferred_connect()
     }
 
+    fn queue_connect(
+        &mut self,
+        future: CoreBluetoothReplyStateShared,
+        require_connected: Option<impl FnOnce() -> bool>,
+    ) -> bool {
+        if let Some(eligible) = require_connected {
+            if self.cancelling_connect
+                || !self.connected_future_state.is_empty()
+                || !self.disconnected_future_state.is_empty()
+                || !eligible()
+            {
+                future.lock().unwrap().set_reply(CoreBluetoothReply::Err(
+                    "System Bluetooth link unavailable for attachment".into(),
+                ));
+                return false;
+            }
+        } else if self.cancelling_connect {
+            self.deferred_connect_future_state.push_back(future);
+            return false;
+        }
+        self.connected_future_state.push_back(future);
+        true
+    }
+
     fn start_deferred_connect(&mut self) -> bool {
         if self.deferred_connect_future_state.is_empty() {
             return false;
@@ -984,6 +1011,7 @@ pub enum CoreBluetoothMessage {
     ConnectDevice {
         peripheral_uuid: Uuid,
         future: CoreBluetoothReplyStateShared,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
     },
     CancelConnect {
         peripheral_uuid: Uuid,
@@ -1546,15 +1574,31 @@ impl CoreBluetoothInternal {
         }
     }
 
-    fn connect_peripheral(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
+    fn connect_peripheral(
+        &mut self,
+        peripheral_uuid: Uuid,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
         trace!("Trying to connect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
-            trace!("Connecting peripheral!");
-            if p.cancelling_connect {
-                p.deferred_connect_future_state.push_back(fut);
-            } else {
-                p.connected_future_state.push_back(fut);
-                unsafe { self.manager.connectPeripheral_options(&p.peripheral, None) };
+            let manager = &self.manager;
+            let eligible = require_connected.map(|(service, live)| {
+                move || {
+                    if !live.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    let services = NSArray::from_retained_slice(&[uuid_to_cbuuid(service)]);
+                    let matches =
+                        unsafe { manager.retrieveConnectedPeripheralsWithServices(&services) };
+                    matches.iter().any(|candidate| {
+                        let identifier = unsafe { candidate.identifier() };
+                        nsuuid_to_uuid(&identifier) == peripheral_uuid
+                    }) && live.load(Ordering::SeqCst)
+                }
+            });
+            if p.queue_connect(fut, eligible) {
+                unsafe { manager.connectPeripheral_options(&p.peripheral, None) };
             }
         } else {
             fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
@@ -2078,9 +2122,9 @@ impl CoreBluetoothInternal {
                     },
                     CoreBluetoothMessage::StartScanning{filter} => self.start_discovery(filter),
                     CoreBluetoothMessage::StopScanning => self.stop_discovery(),
-                    CoreBluetoothMessage::ConnectDevice{peripheral_uuid, future} => {
+                    CoreBluetoothMessage::ConnectDevice{peripheral_uuid, future, require_connected} => {
                         trace!("got connectdevice msg!");
-                        self.connect_peripheral(peripheral_uuid, future);
+                        self.connect_peripheral(peripheral_uuid, require_connected, future);
                     }
                     CoreBluetoothMessage::CancelConnect{peripheral_uuid, future} => {
                         self.cancel_connect(peripheral_uuid, future);

@@ -729,6 +729,173 @@ async fn service_discovery_error_emits_error_event() {
     std::mem::forget(peripheral);
 }
 
+#[derive(Default)]
+struct TestAttachmentManagerState {
+    connected: Mutex<Vec<Retained<CBPeripheral>>>,
+    queried_services: Mutex<Vec<Uuid>>,
+    connect_calls: Mutex<Vec<Uuid>>,
+    retire_on_lookup: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+define_class!(
+    #[unsafe(super(CBCentralManager))]
+    #[thread_kind = AnyThread]
+    #[ivars = TestAttachmentManagerState]
+    struct TestAttachmentManager;
+
+    unsafe impl NSObjectProtocol for TestAttachmentManager {}
+
+    impl TestAttachmentManager {
+        #[unsafe(method_id(retrieveConnectedPeripheralsWithServices:))]
+        fn retrieve_connected(&self, services: &NSArray<CBUUID>) -> Retained<NSArray<CBPeripheral>> {
+            self.ivars().queried_services.lock().unwrap().extend(
+                services.iter().map(|service| cbuuid_to_uuid(&service)),
+            );
+            if let Some(live) = self.ivars().retire_on_lookup.lock().unwrap().take() {
+                live.store(false, Ordering::SeqCst);
+            }
+            NSArray::from_retained_slice(&self.ivars().connected.lock().unwrap())
+        }
+
+        #[unsafe(method(connectPeripheral:options:))]
+        fn connect_peripheral(
+            &self,
+            peripheral: &CBPeripheral,
+            _options: Option<&objc2_foundation::NSDictionary<NSString, AnyObject>>,
+        ) {
+            let identifier = unsafe { peripheral.identifier() };
+            self.ivars().connect_calls.lock().unwrap().push(nsuuid_to_uuid(&identifier));
+        }
+    }
+);
+
+#[tokio::test]
+async fn connect_system_service_rechecks_membership_and_liveness_at_dispatch() {
+    use objc2::{ClassType, runtime::NSObject};
+    use std::mem::{ManuallyDrop, take};
+
+    let peripheral_uuid = Uuid::from_u128(2);
+    let service_uuid = Uuid::from_u128(3);
+    let (known, entry) = new_test_internal(peripheral_uuid);
+    let known = Retained::into_super(known);
+    let other = Retained::into_super(test_peripheral_with_uuid(Uuid::from_u128(4)));
+    std::mem::forget(other.clone());
+
+    let manager = TestAttachmentManager::alloc().set_ivars(TestAttachmentManagerState::default());
+    // Bypass CoreBluetooth initialization and never run its teardown for the fake manager.
+    let manager: Retained<TestAttachmentManager> =
+        unsafe { msg_send![super(manager, NSObject::class()), init] };
+    let (sender, receiver) = mpsc::channel(1);
+    let (event_sender, _) = mpsc::channel(1);
+    let (delegate_sender, delegate_receiver) = mpsc::channel(1);
+    let mut internal = ManuallyDrop::new(CoreBluetoothInternal {
+        manager: Retained::into_super(manager.clone()),
+        delegate: CentralDelegate::new(delegate_sender),
+        peripherals: HashMap::from([(peripheral_uuid, entry)]),
+        delegate_receiver: delegate_receiver.fuse(),
+        event_sender,
+        message_receiver: receiver.fuse(),
+        scanning: false,
+    });
+    let (_peripheral_events, peripheral_receiver) = mpsc::channel(1);
+    let peripheral = Peripheral::new(
+        peripheral_uuid,
+        None,
+        None,
+        std::sync::Weak::new(),
+        peripheral_receiver,
+        sender,
+    );
+
+    for (candidate, live_at_dispatch, retire_on_lookup, attaches) in [
+        (&other, true, false, false),
+        (&known, false, false, false),
+        (&known, true, true, false),
+        (&known, true, false, true),
+    ] {
+        *manager.ivars().connected.lock().unwrap() = vec![known.clone()];
+        let live = Arc::new(AtomicBool::new(true));
+        let mut request = pin!(peripheral.connect_system_service(service_uuid, live.clone()));
+        assert!(matches!(futures::poll!(request.as_mut()), Poll::Pending));
+
+        *manager.ivars().connected.lock().unwrap() = vec![candidate.clone()];
+        live.store(live_at_dispatch, Ordering::SeqCst);
+        if retire_on_lookup {
+            *manager.ivars().retire_on_lookup.lock().unwrap() = Some(live);
+        }
+        tokio::time::timeout(CALLBACK_TIMEOUT, internal.wait_for_message())
+            .await
+            .expect("connect request was not dispatched");
+
+        let queried_services = take(&mut *manager.ivars().queried_services.lock().unwrap());
+        assert_eq!(
+            queried_services,
+            live_at_dispatch.then_some(service_uuid).as_slice()
+        );
+        let connect_calls = take(&mut *manager.ivars().connect_calls.lock().unwrap());
+        assert_eq!(
+            connect_calls,
+            attaches.then_some(peripheral_uuid).as_slice()
+        );
+        let entry = internal.peripherals.get_mut(&peripheral_uuid).unwrap();
+        assert!(entry.deferred_connect_future_state.is_empty());
+        assert_eq!(entry.connected_future_state.len(), usize::from(attaches));
+        if attaches {
+            entry.complete_connect(CoreBluetoothReply::Connected);
+        }
+        let result = tokio::time::timeout(CALLBACK_TIMEOUT, request)
+            .await
+            .expect("attach request neither completed nor refused");
+        if attaches {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::RuntimeError(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn system_attachment_never_queues_behind_a_pending_connection_operation() {
+    async fn assert_attachment_refused(internal: &mut PeripheralInternal) {
+        let deferred = internal.deferred_connect_future_state.len();
+        let pending = internal.connected_future_state.len();
+        let attachment = CoreBluetoothReplyFuture::default();
+        assert!(!internal.queue_connect(
+            attachment.get_state_clone(),
+            Some(|| panic!("system link should not be checked while busy"))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(CALLBACK_TIMEOUT, attachment).await,
+            Ok(CoreBluetoothReply::Err(_))
+        ));
+        assert_eq!(internal.deferred_connect_future_state.len(), deferred);
+        assert_eq!(internal.connected_future_state.len(), pending);
+    }
+
+    let (peripheral, mut internal) = new_test_internal(Uuid::from_u128(2));
+    std::mem::forget(peripheral);
+    internal.cancelling_connect = true;
+    assert_attachment_refused(&mut internal).await;
+
+    let normal_retry = CoreBluetoothReplyFuture::default();
+    assert!(!internal.queue_connect(normal_retry.get_state_clone(), None::<fn() -> bool>));
+    assert_eq!(internal.deferred_connect_future_state.len(), 1);
+    assert!(internal.finish_cancelled_connect_disconnect());
+    assert_eq!(internal.connected_future_state.len(), 1);
+    assert_attachment_refused(&mut internal).await;
+    internal.complete_connect(CoreBluetoothReply::Connected);
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, normal_retry).await,
+        Ok(CoreBluetoothReply::Connected)
+    ));
+
+    let disconnect = CoreBluetoothReplyFuture::default();
+    internal
+        .disconnected_future_state
+        .push_back(disconnect.get_state_clone());
+    assert_attachment_refused(&mut internal).await;
+}
+
 fn new_test_internal(peripheral_uuid: Uuid) -> (Retained<TestPeripheral>, PeripheralInternal) {
     let peripheral_uuid_string = NSString::from_str(&peripheral_uuid.to_string());
     let peripheral_identifier =
