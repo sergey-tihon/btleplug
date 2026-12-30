@@ -9,7 +9,9 @@
 // multiple), see https://forums.developer.apple.com/thread/20810
 
 use super::{
-    central_delegate::{CentralDelegate, CentralDelegateEvent},
+    central_delegate::{
+        CentralDelegate, CentralDelegateEvent, CharacteristicValueUpdate, UniqueRead,
+    },
     ffi,
     future::{BtlePlugFuture, BtlePlugFutureStateShared},
     peripheral::Peripheral,
@@ -31,7 +33,10 @@ use futures::sink::SinkExt;
 use futures::stream::{Fuse, StreamExt};
 use log::{debug, error, trace, warn};
 use objc2::{AnyThread, msg_send};
-use objc2::{rc::Retained, runtime::AnyObject};
+use objc2::{
+    rc::{Retained, Weak as ObjcWeak},
+    runtime::AnyObject,
+};
 use objc2_core_bluetooth::{
     CBCentralManager, CBCentralManagerScanOptionAllowDuplicatesKey, CBCharacteristic,
     CBCharacteristicProperties, CBCharacteristicWriteType, CBDescriptor, CBManager,
@@ -45,6 +50,7 @@ use std::{
     future::Future,
     ops::Deref,
     pin::pin,
+    ptr,
     sync::Arc,
     thread,
 };
@@ -98,12 +104,39 @@ impl DescriptorInternal {
     }
 }
 
+#[derive(Debug)]
+struct PendingCharacteristicRead {
+    characteristic: ObjcWeak<CBCharacteristic>,
+    reply: CharacteristicReadReply,
+}
+
+#[derive(Debug)]
+enum CharacteristicReadReply {
+    Legacy(CoreBluetoothReplyStateShared),
+    Unique(Arc<UniqueRead>),
+}
+
+impl PendingCharacteristicRead {
+    fn matches(&self, characteristic: &CBCharacteristic) -> bool {
+        self.characteristic
+            .load()
+            .is_some_and(|target| ptr::eq(&*target, characteristic))
+    }
+
+    fn complete(self, reply: CoreBluetoothReply) {
+        match self.reply {
+            CharacteristicReadReply::Legacy(future) => future.lock().unwrap().set_reply(reply),
+            CharacteristicReadReply::Unique(read) => read.complete(reply),
+        }
+    }
+}
+
 struct CharacteristicInternal {
     pub characteristic: Retained<CBCharacteristic>,
     pub uuid: Uuid,
     pub properties: CharPropFlags,
     pub descriptors: HashMap<Uuid, DescriptorInternal>,
-    pub read_future_state: VecDeque<CoreBluetoothReplyStateShared>,
+    pub read_future_state: VecDeque<PendingCharacteristicRead>,
     pub write_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     // Invariant: the head is the sole notification request submitted to
     // CoreBluetooth; the tail has not been sent yet. Callbacks do not
@@ -152,11 +185,19 @@ impl CharacteristicInternal {
         }
     }
 
+    fn queue_read(&mut self, reply: CharacteristicReadReply) {
+        self.read_future_state.push_back(PendingCharacteristicRead {
+            characteristic: ObjcWeak::from(&self.characteristic),
+            reply,
+        });
+    }
+
     fn drain_pending_operations(&mut self, error: &CoreBluetoothReply) {
-        for queue in [&mut self.read_future_state, &mut self.write_future_state] {
-            for state in queue.drain(..) {
-                state.lock().unwrap().set_reply(error.clone());
-            }
+        for pending in self.read_future_state.drain(..) {
+            pending.complete(error.clone());
+        }
+        for state in self.write_future_state.drain(..) {
+            state.lock().unwrap().set_reply(error.clone());
         }
         // Drains the submitted head along with the unsent tail; no further
         // request is submitted afterwards.
@@ -782,26 +823,117 @@ impl PeripheralInternal {
             return;
         };
         trace!("Reading value!");
-        if let Some(delegate) = unique {
-            if !delegate.dispatch_unique_read(
+        let reply = if let Some(delegate) = unique {
+            characteristic.read_future_state.retain(|pending| {
+                !matches!(&pending.reply, CharacteristicReadReply::Unique(read) if read.is_retired())
+                    || pending.characteristic.load().is_some()
+            });
+            let previous_generations =
+                characteristic
+                    .read_future_state
+                    .iter()
+                    .filter_map(|pending| match &pending.reply {
+                        CharacteristicReadReply::Unique(read)
+                            if pending.matches(&characteristic.characteristic) =>
+                        {
+                            Some(&read.generation)
+                        }
+                        _ => None,
+                    });
+            let Some(read) = delegate.dispatch_unique_read(
                 &self.peripheral,
-                service_uuid,
-                &service.cbservice,
-                characteristic_uuid,
-                &characteristic.characteristic,
-            ) {
+                (service_uuid, &service.cbservice),
+                (characteristic_uuid, &characteristic.characteristic),
+                &fut,
+                previous_generations,
+            ) else {
                 fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(format!(
                     "No uniquely discovered readable characteristic {characteristic_uuid} in service {service_uuid}; current discovery required"
                 )));
                 return;
-            }
+            };
+            CharacteristicReadReply::Unique(read)
         } else {
             unsafe {
                 self.peripheral
                     .readValueForCharacteristic(&characteristic.characteristic)
             };
+            CharacteristicReadReply::Legacy(fut)
+        };
+        characteristic.queue_read(reply);
+    }
+
+    async fn on_characteristic_read(&mut self, update: CharacteristicValueUpdate) {
+        let CharacteristicValueUpdate {
+            service_uuid,
+            characteristic_uuid,
+            peripheral,
+            service,
+            characteristic,
+            generation,
+            data,
+            error,
+            ..
+        } = update;
+        let Some(current_service) = self.services.get_mut(&service_uuid) else {
+            return;
+        };
+        let Some(current) = current_service
+            .characteristics
+            .get_mut(&characteristic_uuid)
+        else {
+            return;
+        };
+        let current_source = ptr::eq(&*peripheral, &*self.peripheral)
+            && ptr::eq(&*service, &*current_service.cbservice)
+            && ptr::eq(&*characteristic, &*current.characteristic);
+        let reads = &mut current.read_future_state;
+        let legacy = || {
+            reads
+                .iter()
+                .position(|pending| matches!(pending.reply, CharacteristicReadReply::Legacy(_)))
+        };
+        let index = if reads
+            .iter()
+            .any(|pending| matches!(pending.reply, CharacteristicReadReply::Unique(_)))
+        {
+            // Prefer the actual source when strict reads share the queue with legacy reads.
+            reads
+                .iter()
+                .position(|pending| {
+                    pending.matches(&characteristic)
+                        && match &pending.reply {
+                            CharacteristicReadReply::Legacy(_) => true,
+                            CharacteristicReadReply::Unique(read) => {
+                                read.is_retired()
+                                    || (current_source
+                                        && generation.as_ref().is_some_and(|generation| {
+                                            Arc::ptr_eq(generation, &read.generation)
+                                        }))
+                            }
+                        }
+                })
+                .or_else(legacy)
+        } else {
+            legacy()
+        };
+        if let Some(pending) = index.and_then(|index| reads.remove(index)) {
+            pending.complete(match error {
+                Some(error) => CoreBluetoothReply::Err(error),
+                None => CoreBluetoothReply::ReadResult(data),
+            });
+        } else if error.is_none()
+            && let Err(error) = self
+                .event_sender
+                .send(PeripheralEventInternal::Notification(
+                    characteristic_uuid,
+                    service_uuid,
+                    data,
+                ))
+                .await
+        {
+            error!("Error sending notification event: {}", error);
         }
-        characteristic.read_future_state.push_back(fut);
     }
 
     /// Queue a subscribe or unsubscribe request for one characteristic.
@@ -1520,57 +1652,6 @@ impl CoreBluetoothInternal {
         }
     }
 
-    async fn on_characteristic_read(
-        &mut self,
-        peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        data: Vec<u8>,
-        error: Option<String>,
-    ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid)
-            && let Some(service) = peripheral.services.get_mut(&service_uuid)
-            && let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid)
-        {
-            trace!("Got read event!");
-            if let Some(error) = error {
-                if let Some(state) = characteristic.read_future_state.pop_front() {
-                    state
-                        .lock()
-                        .unwrap()
-                        .set_reply(CoreBluetoothReply::Err(error));
-                }
-                return;
-            }
-
-            let mut data_clone = Vec::new();
-            for byte in data.iter() {
-                data_clone.push(*byte);
-            }
-            // Reads and notifications both return the same callback. If
-            // we're trying to do a read, we'll have a future we can
-            // fulfill. Otherwise, just treat the returned value as a
-            // notification and use the event system.
-            if !characteristic.read_future_state.is_empty() {
-                let state = characteristic.read_future_state.pop_front().unwrap();
-                state
-                    .lock()
-                    .unwrap()
-                    .set_reply(CoreBluetoothReply::ReadResult(data_clone));
-            } else if let Err(e) = peripheral
-                .event_sender
-                .send(PeripheralEventInternal::Notification(
-                    characteristic_uuid,
-                    service_uuid,
-                    data,
-                ))
-                .await
-            {
-                error!("Error sending notification event: {}", e);
-            }
-        }
-    }
-
     fn on_characteristic_written(
         &mut self,
         peripheral_uuid: Uuid,
@@ -2058,13 +2139,11 @@ impl CoreBluetoothInternal {
                         characteristic_uuid,
                         error,
                      } => self.on_characteristic_notification_state_updated(peripheral_uuid, service_uuid, characteristic_uuid, error),
-                    CentralDelegateEvent::CharacteristicNotified{
-                        peripheral_uuid,
-                        service_uuid,
-                        characteristic_uuid,
-                        data,
-                        error,
-                     } => self.on_characteristic_read(peripheral_uuid, service_uuid,characteristic_uuid, data, error).await,
+                    CentralDelegateEvent::CharacteristicNotified(update) => {
+                        if let Some(peripheral) = self.peripherals.get_mut(&update.peripheral_uuid) {
+                            peripheral.on_characteristic_read(update).await;
+                        }
+                    },
                     CentralDelegateEvent::CharacteristicWritten{
                         peripheral_uuid,
                         service_uuid,

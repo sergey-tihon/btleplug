@@ -422,9 +422,9 @@ async fn characteristic_discovery_error_preserves_pending_characteristic_read() 
     let mut characteristic_internal = CharacteristicInternal::new(characteristic);
     characteristic_internal.discovered = true;
     let mut pending_read = CoreBluetoothReplyFuture::default();
-    characteristic_internal
-        .read_future_state
-        .push_back(pending_read.get_state_clone());
+    characteristic_internal.queue_read(CharacteristicReadReply::Legacy(
+        pending_read.get_state_clone(),
+    ));
     let service = unsafe {
         CBMutableService::initWithType_primary(
             CBMutableService::alloc(),
@@ -1720,8 +1720,9 @@ async fn rediscovery_preserves_pending_characteristic_read() {
         .characteristics
         .get_mut(&characteristic_uuid)
         .unwrap()
-        .read_future_state
-        .push_back(read_future.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(
+            read_future.get_state_clone(),
+        ));
 
     // Re-discovery hands back a new CBService object for the same UUID.
     let rediscovered_service = unsafe {
@@ -1756,10 +1757,7 @@ async fn rediscovery_preserves_pending_characteristic_read() {
         .read_future_state
         .pop_front()
         .expect("preserved read future");
-    state
-        .lock()
-        .unwrap()
-        .set_reply(CoreBluetoothReply::ReadResult(vec![1, 2, 3]));
+    state.complete(CoreBluetoothReply::ReadResult(vec![1, 2, 3]));
     let reply = tokio::time::timeout(Duration::from_secs(1), read_future)
         .await
         .expect("preserved read future never completed");
@@ -1819,8 +1817,9 @@ async fn rediscovery_errors_pending_read_of_removed_service() {
         .characteristics
         .get_mut(&characteristic_uuid)
         .unwrap()
-        .read_future_state
-        .push_back(read_future.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(
+            read_future.get_state_clone(),
+        ));
 
     let remaining_service = unsafe {
         CBMutableService::initWithType_primary(
@@ -1879,8 +1878,7 @@ async fn drain_pending_operations_errors_service_and_characteristic_queues() {
     let char_read = CoreBluetoothReplyFuture::default();
     let char_write = CoreBluetoothReplyFuture::default();
     characteristic_internal
-        .read_future_state
-        .push_back(char_read.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(char_read.get_state_clone()));
     characteristic_internal
         .write_future_state
         .push_back(char_write.get_state_clone());
@@ -1948,9 +1946,7 @@ async fn set_characteristics_removes_one_while_preserving_another() {
     let kept_read = CoreBluetoothReplyFuture::default();
     let mut kept_characteristic = CharacteristicInternal::new(make_characteristic(kept_uuid));
     kept_characteristic.discovered = true;
-    kept_characteristic
-        .read_future_state
-        .push_back(kept_read.get_state_clone());
+    kept_characteristic.queue_read(CharacteristicReadReply::Legacy(kept_read.get_state_clone()));
 
     internal.services.insert(
         service_uuid,
@@ -2029,9 +2025,9 @@ async fn remove_services_errors_only_the_invalidated_services() {
             ),
         )
     });
-    removed_characteristic
-        .read_future_state
-        .push_back(removed_read.get_state_clone());
+    removed_characteristic.queue_read(CharacteristicReadReply::Legacy(
+        removed_read.get_state_clone(),
+    ));
     internal.services.insert(
         removed_uuid,
         ServiceInternal {
