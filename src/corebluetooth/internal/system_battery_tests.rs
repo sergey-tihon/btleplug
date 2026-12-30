@@ -71,7 +71,15 @@ fn read_battery(
 }
 
 async fn deliver_value(fixture: &mut NotificationFixture, value: u8) {
-    let characteristic = &fixture.characteristics[0].characteristic;
+    let characteristic = fixture.characteristics[0].characteristic.clone();
+    deliver_value_from(fixture, &characteristic, value).await;
+}
+
+async fn deliver_value_from(
+    fixture: &mut NotificationFixture,
+    characteristic: &CBMutableCharacteristic,
+    value: u8,
+) {
     unsafe {
         characteristic.setValue(Some(&NSData::from_vec(vec![value])));
         fixture
@@ -82,30 +90,17 @@ async fn deliver_value(fixture: &mut NotificationFixture, value: u8) {
                 None,
             );
     }
-    let Some(CentralDelegateEvent::CharacteristicNotified {
-        peripheral_uuid,
-        service_uuid,
-        characteristic_uuid,
-        native_characteristic,
-        data,
-        error,
-    }) = tokio::time::timeout(CALLBACK_TIMEOUT, fixture.delegate_receiver.next())
-        .await
-        .unwrap()
+    let Some(CentralDelegateEvent::CharacteristicNotified(update)) =
+        tokio::time::timeout(CALLBACK_TIMEOUT, fixture.delegate_receiver.next())
+            .await
+            .unwrap()
     else {
         panic!("missing battery value event");
     };
-    assert_eq!(peripheral_uuid, fixture.peripheral_uuid);
+    assert_eq!(update.peripheral_uuid, fixture.peripheral_uuid);
     fixture
         .internal
-        .on_value_callback(
-            &fixture.delegate,
-            service_uuid,
-            characteristic_uuid,
-            &native_characteristic,
-            data,
-            error,
-        )
+        .on_characteristic_read(&fixture.delegate, update)
         .await;
 }
 
@@ -199,6 +194,61 @@ async fn managed_battery_values_are_ordered_and_release_only_managed_interest() 
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn managed_battery_ignores_replaced_native_value_callback() {
+    let mut fixture = NotificationFixture::new(&[BATTERY_LEVEL]);
+    fixture.peripheral.set_state(CBPeripheralState::Connected);
+    let old_service = fixture.internal.services[&BATTERY_SERVICE]
+        .cbservice
+        .clone();
+    discover(
+        &mut fixture.internal,
+        &fixture.delegate,
+        &mut fixture.delegate_receiver,
+        &fixture.peripheral,
+        std::slice::from_ref(&old_service),
+    )
+    .await;
+    let current = TestCharacteristic::new(
+        &uuid_to_cbuuid(BATTERY_LEVEL),
+        CBCharacteristicProperties::Read | CBCharacteristicProperties::Notify,
+    );
+    let service = unsafe {
+        CBMutableService::initWithType_primary(
+            CBMutableService::alloc(),
+            &uuid_to_cbuuid(BATTERY_SERVICE),
+            true,
+        )
+    };
+    let level: &CBCharacteristic = &current;
+    unsafe { service.setCharacteristics(Some(&NSArray::from_slice(&[level]))) };
+    let old = std::mem::replace(&mut fixture.characteristics[0].characteristic, current);
+    discover(
+        &mut fixture.internal,
+        &fixture.delegate,
+        &mut fixture.delegate_receiver,
+        &fixture.peripheral,
+        &[Retained::into_super(service)],
+    )
+    .await;
+
+    let (events, mut samples) = tokio::sync::mpsc::channel(2);
+    let setup = CoreBluetoothReplyFuture::default();
+    fixture
+        .internal
+        .start_battery_interest(&fixture.delegate, 1, events, setup.get_state_clone());
+    deliver_notification_state_callback(&mut fixture, 0, None, "replacement battery enable").await;
+    assert!(matches!(setup.await, CoreBluetoothReply::Ok));
+
+    deliver_value_from(&mut fixture, &old, 99).await;
+    assert!(matches!(
+        samples.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    deliver_value(&mut fixture, 98).await;
+    assert_eq!(samples.try_recv().unwrap(), (1, vec![98]));
 }
 
 #[tokio::test]

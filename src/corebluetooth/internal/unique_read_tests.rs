@@ -80,6 +80,24 @@ impl UniqueReadFixture {
             .set_characteristics(service_uuid, characteristics, error);
     }
 
+    async fn deliver_value(&mut self, characteristic: &CBCharacteristic) {
+        unsafe {
+            self.delegate
+                .peripheral_didUpdateValueForCharacteristic_error(
+                    &self.peripheral,
+                    characteristic,
+                    None,
+                );
+        }
+        let event = self.event().await;
+        let CentralDelegateEvent::CharacteristicNotified(update) = event else {
+            panic!("unexpected event: {event:?}");
+        };
+        self.internal
+            .on_characteristic_read(&self.delegate, update)
+            .await;
+    }
+
     fn read(&mut self, unique: bool) -> CoreBluetoothReplyFuture {
         let fut = CoreBluetoothReplyFuture::default();
         self.internal.read_value(
@@ -206,6 +224,77 @@ async fn read_unique_characteristic_dispatches_for_exact_native_instance() {
 
     fixture.request_discovery();
     fixture.assert_rejected().await; // Starting rediscovery revokes the last successful round.
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, read).await,
+        Ok(CoreBluetoothReply::Err(_))
+    ));
+    fixture.deliver_services(None).await;
+    fixture.deliver_characteristics(&target, None).await;
+    fixture.assert_rejected().await; // The reused object still owes its old callback.
+    fixture.deliver_value(&selected).await;
+    let _read = fixture.read(true);
+    let calls = fixture.take_native_reads();
+    assert_eq!(calls.len(), 1);
+    assert!(std::ptr::eq(&*calls[0], &*selected));
+}
+
+#[tokio::test]
+async fn read_unique_characteristic_ignores_replaced_native_value_callback() {
+    let mut fixture = UniqueReadFixture::new();
+    let with_value = |byte| {
+        let characteristic =
+            characteristic(CBCharacteristicProperties::Read | CBCharacteristicProperties::Notify)
+                .downcast::<CBMutableCharacteristic>()
+                .unwrap();
+        unsafe { characteristic.setValue(Some(&NSData::from_vec(vec![byte]))) };
+        Retained::into_super(characteristic)
+    };
+    let old = with_value(0xA1);
+    let old_service = service(SERVICE_UUID, &[&old]);
+    fixture.set_native_services(&[&old_service]);
+    fixture.request_discovery();
+    fixture.deliver_services(None).await;
+    fixture.deliver_characteristics(&old_service, None).await;
+    let old_read = fixture.read(true);
+    let calls = fixture.take_native_reads();
+    assert_eq!(calls.len(), 1);
+    assert!(std::ptr::eq(&*calls[0], &*old));
+
+    let replacement = with_value(0xB2);
+    let replacement_service = service(SERVICE_UUID, &[&replacement]);
+    fixture.set_native_services(&[&replacement_service]);
+    fixture.request_discovery();
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, old_read).await,
+        Ok(CoreBluetoothReply::Err(_))
+    ));
+    fixture.deliver_services(None).await;
+    fixture
+        .deliver_characteristics(&replacement_service, None)
+        .await;
+    let mut current_read = fixture.read(true);
+    let calls = fixture.take_native_reads();
+    assert_eq!(calls.len(), 1);
+    assert!(std::ptr::eq(&*calls[0], &*replacement));
+
+    fixture.deliver_value(&old).await;
+    assert_pending(
+        &mut current_read,
+        "late read callback from old characteristic",
+    )
+    .await;
+    // Notifications use the same delegate method, even with no old waiter left to drain.
+    fixture.deliver_value(&old).await;
+    assert_pending(
+        &mut current_read,
+        "late notification from old characteristic",
+    )
+    .await;
+    fixture.deliver_value(&replacement).await;
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, current_read).await,
+        Ok(CoreBluetoothReply::ReadResult(bytes)) if bytes == [0xB2]
+    ));
 }
 
 #[tokio::test]

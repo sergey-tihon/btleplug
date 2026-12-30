@@ -16,6 +16,7 @@
 // This file may not be copied, modified, or distributed except
 // according to those terms.
 
+use super::internal::{CoreBluetoothReply, CoreBluetoothReplyStateShared};
 use super::utils::nsstring_to_string;
 use super::utils::{core_bluetooth::cbuuid_to_uuid, nsuuid_to_uuid};
 use futures::channel::mpsc::Sender;
@@ -40,7 +41,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     ops::Deref,
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
 };
 use uuid::Uuid;
 
@@ -113,14 +114,7 @@ pub enum CentralDelegateEvent {
         native_characteristic: Retained<CBCharacteristic>,
         error: Option<String>,
     },
-    CharacteristicNotified {
-        peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        native_characteristic: Retained<CBCharacteristic>,
-        data: Vec<u8>,
-        error: Option<String>,
-    },
+    CharacteristicNotified(CharacteristicValueUpdate),
     CharacteristicWritten {
         peripheral_uuid: Uuid,
         service_uuid: Uuid,
@@ -154,6 +148,18 @@ pub enum CentralDelegateEvent {
     ReadyToSendWriteWithoutResponse {
         peripheral_uuid: Uuid,
     },
+}
+
+pub(super) struct CharacteristicValueUpdate {
+    pub peripheral_uuid: Uuid,
+    pub service_uuid: Uuid,
+    pub characteristic_uuid: Uuid,
+    pub peripheral: Retained<CBPeripheral>,
+    pub service: Retained<CBService>,
+    pub characteristic: Retained<CBCharacteristic>,
+    pub generation: Option<Arc<()>>,
+    pub data: Vec<u8>,
+    pub error: Option<String>,
 }
 
 impl Debug for CentralDelegateEvent {
@@ -237,13 +243,13 @@ impl Debug for CentralDelegateEvent {
                 .field("service_uuid", service_uuid)
                 .field("characteristic_uuid", characteristic_uuid)
                 .finish(),
-            CentralDelegateEvent::CharacteristicNotified {
+            CentralDelegateEvent::CharacteristicNotified(CharacteristicValueUpdate {
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
                 data,
                 ..
-            } => f
+            }) => f
                 .debug_struct("CharacteristicNotified")
                 .field("peripheral_uuid", peripheral_uuid)
                 .field("service_uuid", service_uuid)
@@ -358,7 +364,50 @@ impl Debug for CentralDelegateEvent {
 struct DiscoveryEvidence {
     peripheral: Retained<CBPeripheral>,
     services: Retained<NSArray<CBService>>,
-    characteristics: HashMap<Uuid, Retained<NSArray<CBCharacteristic>>>,
+    characteristics: HashMap<Uuid, DiscoveredCharacteristics>,
+}
+
+#[derive(Debug)]
+struct DiscoveredCharacteristics {
+    instances: Retained<NSArray<CBCharacteristic>>,
+    generation: Arc<()>,
+    reads: Vec<Weak<UniqueRead>>,
+}
+
+impl Drop for DiscoveredCharacteristics {
+    fn drop(&mut self) {
+        for read in self.reads.iter().filter_map(Weak::upgrade) {
+            read.complete(CoreBluetoothReply::Err(
+                "Characteristic discovery changed during read; rediscovery required".into(),
+            ));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct UniqueRead {
+    pub generation: Arc<()>,
+    future: Mutex<Option<CoreBluetoothReplyStateShared>>,
+}
+
+impl UniqueRead {
+    pub(super) fn complete(&self, reply: CoreBluetoothReply) {
+        if let Some(future) = self.future.lock().unwrap().take() {
+            future.lock().unwrap().set_reply(reply);
+        }
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.future.lock().unwrap().is_none()
+    }
+
+    pub(super) fn is_abandoned(&self) -> bool {
+        self.future
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|future| Arc::strong_count(future) == 1)
+    }
 }
 
 fn has_unique_instance<T: objc2::Message + Deref<Target = CBAttribute>>(
@@ -373,24 +422,6 @@ fn has_unique_instance<T: objc2::Message + Deref<Target = CBAttribute>>(
         .next()
         .is_some_and(|instance| ptr::eq(&*instance, target))
         && matches.next().is_none()
-}
-
-impl DiscoveryEvidence {
-    fn has_unique_characteristic(
-        &self,
-        service_uuid: Uuid,
-        service: &CBService,
-        characteristic_uuid: Uuid,
-        characteristic: &CBCharacteristic,
-    ) -> bool {
-        has_unique_instance(&self.services, service, service_uuid)
-            && self
-                .characteristics
-                .get(&service_uuid)
-                .is_some_and(|instances| {
-                    has_unique_instance(instances, characteristic, characteristic_uuid)
-                })
-    }
 }
 
 #[derive(Debug)]
@@ -652,7 +683,14 @@ define_class!(
                     && ptr::eq(&*evidence.peripheral, peripheral)
                     && has_unique_instance(&evidence.services, service, service_uuid)
                 {
-                    evidence.characteristics.insert(service_uuid, chars.copy());
+                    evidence.characteristics.insert(
+                        service_uuid,
+                        DiscoveredCharacteristics {
+                            instances: chars.copy(),
+                            generation: Arc::new(()),
+                            reads: Vec::new(),
+                        },
+                    );
                 }
                 chars
             };
@@ -749,14 +787,28 @@ define_class!(
             let service_uuid = cbuuid_to_uuid(&raw_service_uuid);
             let raw_char_uuid = unsafe { characteristic.UUID() };
             let characteristic_uuid = cbuuid_to_uuid(&raw_char_uuid);
-            self.send_event(CentralDelegateEvent::CharacteristicNotified {
-                peripheral_uuid,
-                service_uuid,
-                characteristic_uuid,
-                native_characteristic: characteristic.retain(),
-                data: get_characteristic_value(characteristic),
-                error: error.map(|e| e.localizedDescription().to_string()),
-            });
+            let generation = self
+                .ivars()
+                .discovery
+                .lock()
+                .unwrap()
+                .get(&peripheral_uuid)
+                .filter(|evidence| ptr::eq(&*evidence.peripheral, peripheral))
+                .and_then(|evidence| evidence.characteristics.get(&service_uuid))
+                .map(|discovered| discovered.generation.clone());
+            self.send_event(CentralDelegateEvent::CharacteristicNotified(
+                CharacteristicValueUpdate {
+                    peripheral_uuid,
+                    service_uuid,
+                    characteristic_uuid,
+                    characteristic: characteristic.retain(),
+                    service,
+                    peripheral: peripheral.retain(),
+                    generation,
+                    data: get_characteristic_value(characteristic),
+                    error: error.map(|e| e.localizedDescription().to_string()),
+                },
+            ));
         }
 
         #[unsafe(method(peripheral:didWriteValueForCharacteristic:error:))]
@@ -1033,28 +1085,79 @@ impl CentralDelegate {
         self.ivars().discovery.lock().unwrap().clear();
     }
 
-    pub(super) fn with_unique_readable_characteristic(
+    pub(super) fn dispatch_unique_read<'a>(
         &self,
         peripheral: &CBPeripheral,
-        service_uuid: Uuid,
-        service: &CBService,
-        characteristic_uuid: Uuid,
-        characteristic: &CBCharacteristic,
+        service: (Uuid, &CBService),
+        characteristic: (Uuid, &CBCharacteristic),
+        future: &CoreBluetoothReplyStateShared,
+        mut previous_generations: impl Iterator<Item = &'a Arc<()>>,
+    ) -> Option<Arc<UniqueRead>> {
+        self.with_unique_readable_characteristic(
+            peripheral,
+            service,
+            characteristic,
+            |discovered| {
+                // A callback for a reused object cannot identify which generation dispatched it.
+                if previous_generations
+                    .any(|previous| !Arc::ptr_eq(previous, &discovered.generation))
+                {
+                    return None;
+                }
+                let read = Arc::new(UniqueRead {
+                    generation: discovered.generation.clone(),
+                    future: Mutex::new(Some(future.clone())),
+                });
+                discovered.reads.retain(|read| read.strong_count() != 0);
+                discovered.reads.push(Arc::downgrade(&read));
+                unsafe { peripheral.readValueForCharacteristic(characteristic.1) };
+                Some(read)
+            },
+        )?
+    }
+
+    pub(super) fn dispatch_unique_subscription(
+        &self,
+        peripheral: &CBPeripheral,
+        service: (Uuid, &CBService),
+        characteristic: (Uuid, &CBCharacteristic),
         dispatch: impl FnOnce(),
     ) -> bool {
-        // Keep validation and dispatch ordered with native callback invalidations.
-        let discovery = self.ivars().discovery.lock().unwrap();
-        if discovery
-            .get(&peripheral_uuid(peripheral))
-            .is_some_and(|evidence| {
-                ptr::eq(&*evidence.peripheral, peripheral)
-                    && evidence.has_unique_characteristic(
-                        service_uuid,
-                        service,
-                        characteristic_uuid,
-                        characteristic,
-                    )
-            })
+        self.with_unique_readable_characteristic(peripheral, service, characteristic, |_| {
+            dispatch()
+        })
+        .is_some()
+    }
+
+    pub(super) fn is_current_unique_value_update(
+        &self,
+        update: &CharacteristicValueUpdate,
+    ) -> bool {
+        let Some(generation) = &update.generation else {
+            return false;
+        };
+        self.with_unique_readable_characteristic(
+            &update.peripheral,
+            (update.service_uuid, &update.service),
+            (update.characteristic_uuid, &update.characteristic),
+            |discovered| Arc::ptr_eq(generation, &discovered.generation),
+        ) == Some(true)
+    }
+
+    fn with_unique_readable_characteristic<T>(
+        &self,
+        peripheral: &CBPeripheral,
+        (service_uuid, service): (Uuid, &CBService),
+        (characteristic_uuid, characteristic): (Uuid, &CBCharacteristic),
+        with: impl FnOnce(&mut DiscoveredCharacteristics) -> T,
+    ) -> Option<T> {
+        // Keep native validation and dispatch ordered with discovery invalidations.
+        let mut discovery = self.ivars().discovery.lock().unwrap();
+        let evidence = discovery.get_mut(&peripheral_uuid(peripheral))?;
+        let discovered = evidence.characteristics.get_mut(&service_uuid)?;
+        if ptr::eq(&*evidence.peripheral, peripheral)
+            && has_unique_instance(&evidence.services, service, service_uuid)
+            && has_unique_instance(&discovered.instances, characteristic, characteristic_uuid)
             && unsafe {
                 peripheral.state() == CBPeripheralState::Connected
                     && characteristic
@@ -1071,10 +1174,9 @@ impl CentralDelegate {
                     })
             }
         {
-            dispatch();
-            true
+            Some(with(discovered))
         } else {
-            false
+            None
         }
     }
 
