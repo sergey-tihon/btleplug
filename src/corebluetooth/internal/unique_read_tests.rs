@@ -100,12 +100,13 @@ impl UniqueReadFixture {
 
     fn read(&mut self, unique: bool) -> CoreBluetoothReplyFuture {
         let fut = CoreBluetoothReplyFuture::default();
-        self.internal.read_value(
-            SERVICE_UUID,
-            CHARACTERISTIC_UUID,
-            unique.then_some(&self.delegate),
-            fut.get_state_clone(),
-        );
+        let target = if unique {
+            CharacteristicReadTarget::Unique(SERVICE_UUID, CHARACTERISTIC_UUID)
+        } else {
+            CharacteristicReadTarget::Legacy(SERVICE_UUID, CHARACTERISTIC_UUID)
+        };
+        self.internal
+            .read_value(&self.delegate, target, fut.get_state_clone());
         fut
     }
 

@@ -63,8 +63,8 @@ use uuid::Uuid;
 /// ATT Write Command PDUs reserve one byte for the opcode and two bytes for
 /// the attribute handle (Bluetooth Core Specification, Vol 3, Part F, 3.4.5.3).
 const ATT_WRITE_COMMAND_HEADER_LEN: usize = 3;
-pub(crate) const BATTERY_SERVICE: Uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
-pub(crate) const BATTERY_LEVEL: Uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
+const BATTERY_SERVICE: Uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+const BATTERY_LEVEL: Uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
 
 fn maximum_write_value_length_to_att_mtu(maximum_write_value_length: usize) -> Result<u16, String> {
     if maximum_write_value_length == 0 {
@@ -845,12 +845,19 @@ impl PeripheralInternal {
 
     fn read_value(
         &mut self,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        unique: Option<&CentralDelegate>,
+        delegate: &CentralDelegate,
+        target: CharacteristicReadTarget,
         fut: CoreBluetoothReplyStateShared,
     ) {
-        if unique.is_some() && unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
+        let (service_uuid, characteristic_uuid) = match target {
+            CharacteristicReadTarget::Legacy(service, characteristic)
+            | CharacteristicReadTarget::Unique(service, characteristic) => {
+                (service, characteristic)
+            }
+            CharacteristicReadTarget::SystemBattery => (BATTERY_SERVICE, BATTERY_LEVEL),
+        };
+        let unique = !matches!(target, CharacteristicReadTarget::Legacy(..));
+        if unique && unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
             fut.lock()
                 .unwrap()
                 .set_reply(CoreBluetoothReply::NotConnected);
@@ -860,12 +867,20 @@ impl PeripheralInternal {
             complete_missing(fut, "Service");
             return;
         };
+        if matches!(target, CharacteristicReadTarget::SystemBattery)
+            && (!service.discovered || service.undiscovered_characteristics != 0)
+        {
+            fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
+                "Battery Service discovery is not complete".into(),
+            ));
+            return;
+        }
         let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid) else {
             complete_missing(fut, "Characteristic");
             return;
         };
         trace!("Reading value!");
-        let reply = if let Some(delegate) = unique {
+        let reply = if unique {
             characteristic.read_future_state.retain(|pending| {
                 !matches!(&pending.reply, CharacteristicReadReply::Unique(read) if read.is_retired())
                     || pending.characteristic.load().is_some()
@@ -1339,6 +1354,13 @@ impl Debug for CoreBluetoothInternal {
 }
 
 #[derive(Debug)]
+pub(crate) enum CharacteristicReadTarget {
+    Legacy(Uuid, Uuid),
+    Unique(Uuid, Uuid),
+    SystemBattery,
+}
+
+#[derive(Debug)]
 pub enum CoreBluetoothMessage {
     GetAdapterState {
         future: CoreBluetoothReplyStateShared,
@@ -1362,9 +1384,7 @@ pub enum CoreBluetoothMessage {
     },
     ReadValue {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        require_unique: bool,
+        target: CharacteristicReadTarget,
         future: CoreBluetoothReplyStateShared,
     },
     WriteValue {
@@ -1991,21 +2011,14 @@ impl CoreBluetoothInternal {
     fn read_value(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        require_unique: bool,
+        target: CharacteristicReadTarget,
         fut: CoreBluetoothReplyStateShared,
     ) {
         let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) else {
             complete_missing(fut, "Peripheral");
             return;
         };
-        peripheral.read_value(
-            service_uuid,
-            characteristic_uuid,
-            require_unique.then_some(&self.delegate),
-            fut,
-        );
+        peripheral.read_value(&self.delegate, target, fut);
     }
 
     fn subscribe(
@@ -2431,8 +2444,8 @@ impl CoreBluetoothInternal {
                     CoreBluetoothMessage::DisconnectDevice{peripheral_uuid, future} => {
                         self.disconnect_peripheral(peripheral_uuid, future);
                     }
-                    CoreBluetoothMessage::ReadValue{peripheral_uuid, service_uuid, characteristic_uuid, require_unique, future} => {
-                        self.read_value(peripheral_uuid, service_uuid, characteristic_uuid, require_unique, future)
+                    CoreBluetoothMessage::ReadValue{peripheral_uuid, target, future} => {
+                        self.read_value(peripheral_uuid, target, future)
                     }
                     CoreBluetoothMessage::WriteValue{
                         peripheral_uuid,service_uuid,

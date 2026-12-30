@@ -7,6 +7,25 @@ async fn discover(
     peripheral: &TestPeripheral,
     services: &[Retained<CBService>],
 ) {
+    let discovery =
+        discover_characteristics(internal, delegate, events, peripheral, services).await;
+    let (&service_uuid, service) = internal.services.iter().next().unwrap();
+    if service.characteristics.contains_key(&BATTERY_LEVEL) {
+        internal.set_characteristic_descriptors(service_uuid, BATTERY_LEVEL, HashMap::new(), false);
+    }
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, discovery).await,
+        Ok(CoreBluetoothReply::ServicesDiscovered(..))
+    ));
+}
+
+async fn discover_characteristics(
+    internal: &mut PeripheralInternal,
+    delegate: &CentralDelegate,
+    events: &mut Receiver<CentralDelegateEvent>,
+    peripheral: &TestPeripheral,
+    services: &[Retained<CBService>],
+) -> CoreBluetoothReplyFuture {
     *peripheral.ivars().services.lock().unwrap() = Some(NSArray::from_retained_slice(services));
     let discovery = CoreBluetoothReplyFuture::default();
     internal.discover_services(delegate, discovery.get_state_clone());
@@ -39,21 +58,9 @@ async fn discover(
         else {
             panic!("missing characteristics event");
         };
-        let has_level = characteristics.contains_key(&BATTERY_LEVEL);
         internal.set_characteristics(service_uuid, characteristics, error);
-        if has_level {
-            internal.set_characteristic_descriptors(
-                service_uuid,
-                BATTERY_LEVEL,
-                HashMap::new(),
-                false,
-            );
-        }
     }
-    assert!(matches!(
-        tokio::time::timeout(CALLBACK_TIMEOUT, discovery).await,
-        Ok(CoreBluetoothReply::ServicesDiscovered(..))
-    ));
+    discovery
 }
 
 fn read_battery(
@@ -62,9 +69,8 @@ fn read_battery(
 ) -> CoreBluetoothReplyFuture {
     let read = CoreBluetoothReplyFuture::default();
     internal.read_value(
-        BATTERY_SERVICE,
-        BATTERY_LEVEL,
-        Some(delegate),
+        delegate,
+        CharacteristicReadTarget::SystemBattery,
         read.get_state_clone(),
     );
     read
@@ -102,6 +108,72 @@ async fn deliver_value_from(
         .internal
         .on_characteristic_read(&fixture.delegate, update)
         .await;
+}
+
+#[tokio::test]
+async fn read_system_battery_requires_completed_descriptor_discovery_before_dispatch() {
+    let mut fixture = NotificationFixture::new(&[BATTERY_LEVEL]);
+    fixture.peripheral.set_state(CBPeripheralState::Connected);
+    let service = fixture.internal.services[&BATTERY_SERVICE]
+        .cbservice
+        .clone();
+    let mut discovery = discover_characteristics(
+        &mut fixture.internal,
+        &fixture.delegate,
+        &mut fixture.delegate_receiver,
+        &fixture.peripheral,
+        &[service],
+    )
+    .await;
+    assert_pending(&mut discovery, "descriptors not discovered yet").await;
+
+    let read = read_battery(&mut fixture.internal, &fixture.delegate);
+    let native_reads = &fixture.peripheral.ivars().read_value_calls;
+    assert!(native_reads.lock().unwrap().is_empty());
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, read).await,
+        Ok(CoreBluetoothReply::Err(_))
+    ));
+
+    let unique_read = CoreBluetoothReplyFuture::default();
+    fixture.internal.read_value(
+        &fixture.delegate,
+        CharacteristicReadTarget::Unique(BATTERY_SERVICE, BATTERY_LEVEL),
+        unique_read.get_state_clone(),
+    );
+    assert_eq!(native_reads.lock().unwrap().len(), 1);
+    deliver_value(&mut fixture, 98).await;
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, unique_read).await,
+        Ok(CoreBluetoothReply::ReadResult(bytes)) if bytes == [98]
+    ));
+
+    fixture.internal.set_characteristic_descriptors(
+        BATTERY_SERVICE,
+        BATTERY_LEVEL,
+        HashMap::new(),
+        false,
+    );
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, discovery).await,
+        Ok(CoreBluetoothReply::ServicesDiscovered(..))
+    ));
+    let read = read_battery(&mut fixture.internal, &fixture.delegate);
+    assert_eq!(
+        fixture
+            .peripheral
+            .ivars()
+            .read_value_calls
+            .lock()
+            .unwrap()
+            .len(),
+        2
+    );
+    deliver_value(&mut fixture, 97).await;
+    assert!(matches!(
+        tokio::time::timeout(CALLBACK_TIMEOUT, read).await,
+        Ok(CoreBluetoothReply::BatterySample(1, bytes)) if bytes == [97]
+    ));
 }
 
 #[tokio::test]

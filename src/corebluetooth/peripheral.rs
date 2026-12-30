@@ -7,8 +7,8 @@
 
 use super::adapter::{KeepAlive, keep_alive_stream};
 use super::internal::{
-    BATTERY_LEVEL, BATTERY_SERVICE, CoreBluetoothMessage, CoreBluetoothReply,
-    CoreBluetoothReplyFuture, CoreBluetoothReplyStateShared, PeripheralEventInternal,
+    CharacteristicReadTarget, CoreBluetoothMessage, CoreBluetoothReply, CoreBluetoothReplyFuture,
+    CoreBluetoothReplyStateShared, PeripheralEventInternal,
 };
 use crate::{
     Error, Result,
@@ -111,15 +111,19 @@ impl Peripheral {
         service_uuid: Uuid,
         characteristic_uuid: Uuid,
     ) -> Result<Vec<u8>> {
-        self.read_characteristic(service_uuid, characteristic_uuid, true)
-            .await
-            .map(|(_, bytes)| bytes)
+        self.read_characteristic(CharacteristicReadTarget::Unique(
+            service_uuid,
+            characteristic_uuid,
+        ))
+        .await
+        .map(|(_, bytes)| bytes)
     }
 
     /// Read the uniquely discovered standard Battery Level and its session sequence.
+    /// Battery Service discovery must be complete before a native read can be sent.
     pub async fn read_system_battery(&self) -> Result<(u64, Vec<u8>)> {
         let (sequence, bytes) = self
-            .read_characteristic(BATTERY_SERVICE, BATTERY_LEVEL, true)
+            .read_characteristic(CharacteristicReadTarget::SystemBattery)
             .await?;
         match sequence {
             Some(sequence) => Ok((sequence, bytes)),
@@ -131,9 +135,7 @@ impl Peripheral {
 
     async fn read_characteristic(
         &self,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        require_unique: bool,
+        target: CharacteristicReadTarget,
     ) -> Result<(Option<u64>, Vec<u8>)> {
         let fut = CoreBluetoothReplyFuture::default();
         self.shared
@@ -141,9 +143,7 @@ impl Peripheral {
             .to_owned()
             .send(CoreBluetoothMessage::ReadValue {
                 peripheral_uuid: self.shared.uuid,
-                service_uuid,
-                characteristic_uuid,
-                require_unique,
+                target,
                 future: fut.get_state_clone(),
             })
             .await?;
@@ -1224,9 +1224,12 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
-        self.read_characteristic(characteristic.service_uuid, characteristic.uuid, false)
-            .await
-            .map(|(_, bytes)| bytes)
+        self.read_characteristic(CharacteristicReadTarget::Legacy(
+            characteristic.service_uuid,
+            characteristic.uuid,
+        ))
+        .await
+        .map(|(_, bytes)| bytes)
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {
