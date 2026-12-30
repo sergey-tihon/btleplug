@@ -22,7 +22,7 @@ use futures::channel::mpsc::Sender;
 use futures::sink::SinkExt;
 use log::{error, trace, warn};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, rc::Retained};
+use objc2::{AnyThread, ClassType, DefinedClass, Message, define_class, msg_send, rc::Retained};
 use objc2_core_bluetooth::{
     CBAdvertisementDataLocalNameKey, CBAdvertisementDataManufacturerDataKey,
     CBAdvertisementDataServiceDataKey, CBAdvertisementDataServiceUUIDsKey,
@@ -110,12 +110,14 @@ pub enum CentralDelegateEvent {
         peripheral_uuid: Uuid,
         service_uuid: Uuid,
         characteristic_uuid: Uuid,
+        native_characteristic: Retained<CBCharacteristic>,
         error: Option<String>,
     },
     CharacteristicNotified {
         peripheral_uuid: Uuid,
         service_uuid: Uuid,
         characteristic_uuid: Uuid,
+        native_characteristic: Retained<CBCharacteristic>,
         data: Vec<u8>,
         error: Option<String>,
     },
@@ -751,6 +753,7 @@ define_class!(
                 peripheral_uuid,
                 service_uuid,
                 characteristic_uuid,
+                native_characteristic: characteristic.retain(),
                 data: get_characteristic_value(characteristic),
                 error: error.map(|e| e.localizedDescription().to_string()),
             });
@@ -820,6 +823,7 @@ define_class!(
                     peripheral_uuid,
                     service_uuid,
                     characteristic_uuid,
+                    native_characteristic: characteristic.retain(),
                     error: error.map(|e| e.localizedDescription().to_string()),
                 },
             );
@@ -1029,13 +1033,14 @@ impl CentralDelegate {
         self.ivars().discovery.lock().unwrap().clear();
     }
 
-    pub(super) fn dispatch_unique_read(
+    pub(super) fn with_unique_readable_characteristic(
         &self,
         peripheral: &CBPeripheral,
         service_uuid: Uuid,
         service: &CBService,
         characteristic_uuid: Uuid,
         characteristic: &CBCharacteristic,
+        dispatch: impl FnOnce(),
     ) -> bool {
         // Keep validation and dispatch ordered with native callback invalidations.
         let discovery = self.ivars().discovery.lock().unwrap();
@@ -1066,7 +1071,7 @@ impl CentralDelegate {
                     })
             }
         {
-            unsafe { peripheral.readValueForCharacteristic(characteristic) };
+            dispatch();
             true
         } else {
             false

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
+#[path = "system_battery_tests.rs"]
+mod system_battery_tests;
 #[path = "unique_read_tests.rs"]
 mod unique_read_tests;
 use futures::StreamExt;
@@ -342,6 +344,7 @@ async fn deliver_notification_state_callback(
         peripheral_uuid,
         service_uuid,
         characteristic_uuid,
+        native_characteristic,
         error: event_error,
     } = event
     else {
@@ -355,9 +358,12 @@ async fn deliver_notification_state_callback(
     );
     let expected_error = error.map(|error| error.localizedDescription().to_string());
     assert_eq!(event_error, expected_error, "{context}");
-    fixture
-        .internal
-        .on_notification_state_updated(service_uuid, characteristic_uuid, event_error);
+    fixture.internal.on_notification_state_updated(
+        service_uuid,
+        characteristic_uuid,
+        &native_characteristic,
+        event_error,
+    );
     expected_error
 }
 
