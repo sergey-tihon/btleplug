@@ -37,7 +37,10 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     hash::Hash,
     pin::Pin,
-    sync::{Arc, Mutex, atomic::AtomicU16},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU16},
+    },
 };
 use tokio::sync::broadcast;
 use tokio::task;
@@ -662,6 +665,7 @@ mod tests {
                 CoreBluetoothMessage::ConnectDevice {
                     peripheral_uuid: uuid,
                     future,
+                    require_connected: None,
                 } => {
                     assert_eq!(uuid, peripheral_uuid);
                     future
@@ -926,6 +930,52 @@ impl Drop for ConnectCancelGuard {
     }
 }
 
+impl Peripheral {
+    /// Request an app-local attachment if CoreBluetooth still reports this peripheral
+    /// as system-connected for `service` when the request is dispatched.
+    ///
+    /// Set `live` to `false` to retire the request before dispatch. An attachment
+    /// is refused rather than queued behind an in-progress connect or disconnect.
+    pub async fn connect_system_service(&self, service: Uuid, live: Arc<AtomicBool>) -> Result<()> {
+        self.connect_inner(Some((service, live))).await
+    }
+
+    async fn connect_inner(
+        &self,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
+    ) -> Result<()> {
+        let fut = CoreBluetoothReplyFuture::default();
+        let fut_state = fut.get_state_clone();
+        let mut cancel_guard = ConnectCancelGuard {
+            peripheral_uuid: self.shared.uuid,
+            future: Some(fut_state.clone()),
+            sender: self.shared.message_sender.clone(),
+        };
+        self.shared
+            .message_sender
+            .to_owned()
+            .send(CoreBluetoothMessage::ConnectDevice {
+                peripheral_uuid: self.shared.uuid,
+                future: fut_state,
+                require_connected,
+            })
+            .await?;
+        let reply = fut.await;
+        cancel_guard.disarm();
+        match reply {
+            CoreBluetoothReply::Connected => {
+                self.shared
+                    .mtu
+                    .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
+            }
+            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
+            _ => panic!("Shouldn't get anything but connected or err!"),
+        }
+        trace!("Device connected!");
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl api::Peripheral for Peripheral {
     fn id(&self) -> PeripheralId {
@@ -974,34 +1024,7 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
-        let fut = CoreBluetoothReplyFuture::default();
-        let fut_state = fut.get_state_clone();
-        let mut cancel_guard = ConnectCancelGuard {
-            peripheral_uuid: self.shared.uuid,
-            future: Some(fut_state.clone()),
-            sender: self.shared.message_sender.clone(),
-        };
-        self.shared
-            .message_sender
-            .to_owned()
-            .send(CoreBluetoothMessage::ConnectDevice {
-                peripheral_uuid: self.shared.uuid,
-                future: fut_state,
-            })
-            .await?;
-        let reply = fut.await;
-        cancel_guard.disarm();
-        match reply {
-            CoreBluetoothReply::Connected => {
-                self.shared
-                    .mtu
-                    .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
-            }
-            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
-            _ => panic!("Shouldn't get anything but connected or err!"),
-        }
-        trace!("Device connected!");
-        Ok(())
+        self.connect_inner(None).await
     }
 
     async fn disconnect(&self) -> Result<()> {
