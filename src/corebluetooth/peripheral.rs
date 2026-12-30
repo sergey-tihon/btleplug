@@ -7,7 +7,7 @@
 
 use super::adapter::{KeepAlive, keep_alive_stream};
 use super::internal::{
-    CoreBluetoothMessage, CoreBluetoothReply, CoreBluetoothReplyFuture,
+    CharacteristicReadTarget, CoreBluetoothMessage, CoreBluetoothReply, CoreBluetoothReplyFuture,
     CoreBluetoothReplyStateShared, PeripheralEventInternal,
 };
 use crate::{
@@ -37,7 +37,10 @@ use std::{
     fmt::{self, Debug, Display, Formatter},
     hash::Hash,
     pin::Pin,
-    sync::{Arc, Mutex, atomic::AtomicU16},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU16},
+    },
 };
 use tokio::sync::broadcast;
 use tokio::task;
@@ -96,6 +99,63 @@ impl Shared {
 }
 
 impl Peripheral {
+    /// Read a characteristic only if CoreBluetooth discovered exactly one instance of
+    /// the service UUID and exactly one instance of the characteristic UUID in that service.
+    ///
+    /// Call [`api::Peripheral::discover_services`] on the current connection first,
+    /// and again if services are invalidated. Returns an error if current native
+    /// discovery cannot establish that the characteristic is unique and readable.
+    /// Unlike [`api::Peripheral::read`], this does not silently choose among duplicates.
+    pub async fn read_unique_characteristic(
+        &self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+    ) -> Result<Vec<u8>> {
+        self.read_characteristic(CharacteristicReadTarget::Unique(
+            service_uuid,
+            characteristic_uuid,
+        ))
+        .await
+        .map(|(_, bytes)| bytes)
+    }
+
+    /// Read the uniquely discovered standard Battery Level and its session sequence.
+    /// Battery Service discovery must be complete before a native read can be sent.
+    pub async fn read_system_battery(&self) -> Result<(u64, Vec<u8>)> {
+        let (sequence, bytes) = self
+            .read_characteristic(CharacteristicReadTarget::SystemBattery)
+            .await?;
+        match sequence {
+            Some(sequence) => Ok((sequence, bytes)),
+            None => Err(Error::RuntimeError(
+                "Battery discovery no longer qualified".into(),
+            )),
+        }
+    }
+
+    async fn read_characteristic(
+        &self,
+        target: CharacteristicReadTarget,
+    ) -> Result<(Option<u64>, Vec<u8>)> {
+        let fut = CoreBluetoothReplyFuture::default();
+        self.shared
+            .message_sender
+            .to_owned()
+            .send(CoreBluetoothMessage::ReadValue {
+                peripheral_uuid: self.shared.uuid,
+                target,
+                future: fut.get_state_clone(),
+            })
+            .await?;
+        match fut.await {
+            CoreBluetoothReply::BatterySample(sequence, bytes) => Ok((Some(sequence), bytes)),
+            CoreBluetoothReply::ReadResult(bytes) => Ok((None, bytes)),
+            CoreBluetoothReply::NotConnected => Err(Error::NotConnected),
+            CoreBluetoothReply::Err(msg) => Err(Error::RuntimeError(msg)),
+            _ => panic!("Shouldn't get anything but read result!"),
+        }
+    }
+
     // This calls tokio::task::spawn, so it must be called from the context of a Tokio Runtime.
     pub(crate) fn new(
         uuid: Uuid,
@@ -662,6 +722,7 @@ mod tests {
                 CoreBluetoothMessage::ConnectDevice {
                     peripheral_uuid: uuid,
                     future,
+                    require_connected: None,
                 } => {
                     assert_eq!(uuid, peripheral_uuid);
                     future
@@ -893,25 +954,20 @@ impl Debug for Peripheral {
     }
 }
 
-struct ConnectCancelGuard {
-    peripheral_uuid: Uuid,
-    future: Option<CoreBluetoothReplyStateShared>,
+struct CleanupOnDrop {
+    message: Option<CoreBluetoothMessage>,
     sender: Sender<CoreBluetoothMessage>,
 }
 
-impl ConnectCancelGuard {
+impl CleanupOnDrop {
     fn disarm(&mut self) {
-        self.future = None;
+        self.message = None;
     }
 }
 
-impl Drop for ConnectCancelGuard {
+impl Drop for CleanupOnDrop {
     fn drop(&mut self) {
-        if let Some(future) = self.future.take() {
-            let msg = CoreBluetoothMessage::CancelConnect {
-                peripheral_uuid: self.peripheral_uuid,
-                future,
-            };
+        if let Some(msg) = self.message.take() {
             if let Err(err) = self.sender.try_send(msg)
                 && err.is_full()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -923,6 +979,118 @@ impl Drop for ConnectCancelGuard {
                 });
             }
         }
+    }
+}
+
+impl Peripheral {
+    /// Request an app-local attachment if CoreBluetooth still reports this peripheral
+    /// as system-connected for `service` when the request is dispatched.
+    ///
+    /// Set `live` to `false` to retire the request before dispatch. An attachment
+    /// is refused rather than queued behind an in-progress connect or disconnect.
+    pub async fn connect_system_service(&self, service: Uuid, live: Arc<AtomicBool>) -> Result<()> {
+        self.connect_inner(Some((service, live))).await
+    }
+
+    /// Observe the uniquely discovered Battery Level without borrowing existing notification interest.
+    pub async fn start_system_battery_interest(
+        &self,
+        id: u64,
+        events: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    ) -> Result<()> {
+        let stop =
+            self.stop_battery_message(id, CoreBluetoothReplyFuture::default().get_state_clone());
+        let mut cleanup = CleanupOnDrop {
+            message: Some(stop),
+            sender: self.shared.message_sender.clone(),
+        };
+        let future = CoreBluetoothReplyFuture::default();
+        self.shared
+            .message_sender
+            .clone()
+            .send(CoreBluetoothMessage::StartBatteryInterest {
+                peripheral_uuid: self.shared.uuid,
+                id,
+                events,
+                future: future.get_state_clone(),
+            })
+            .await?;
+        match future.await {
+            CoreBluetoothReply::Ok => {
+                cleanup.disarm();
+                Ok(())
+            }
+            CoreBluetoothReply::Err(message) => Err(Error::RuntimeError(message)),
+            _ => Err(Error::RuntimeError(
+                "Battery subscription did not complete".into(),
+            )),
+        }
+    }
+
+    /// Release only notification interest opened under this registration ID.
+    pub async fn stop_system_battery_interest(&self, id: u64) -> Result<()> {
+        let future = CoreBluetoothReplyFuture::default();
+        self.shared
+            .message_sender
+            .clone()
+            .send(self.stop_battery_message(id, future.get_state_clone()))
+            .await?;
+        match future.await {
+            CoreBluetoothReply::Ok => Ok(()),
+            CoreBluetoothReply::Err(message) => Err(Error::RuntimeError(message)),
+            _ => Err(Error::RuntimeError(
+                "Battery unsubscription did not complete".into(),
+            )),
+        }
+    }
+
+    fn stop_battery_message(
+        &self,
+        id: u64,
+        future: CoreBluetoothReplyStateShared,
+    ) -> CoreBluetoothMessage {
+        CoreBluetoothMessage::StopBatteryInterest {
+            peripheral_uuid: self.shared.uuid,
+            id,
+            future,
+        }
+    }
+
+    async fn connect_inner(
+        &self,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
+    ) -> Result<()> {
+        let fut = CoreBluetoothReplyFuture::default();
+        let fut_state = fut.get_state_clone();
+        let mut cancel_guard = CleanupOnDrop {
+            message: Some(CoreBluetoothMessage::CancelConnect {
+                peripheral_uuid: self.shared.uuid,
+                future: fut_state.clone(),
+            }),
+            sender: self.shared.message_sender.clone(),
+        };
+        self.shared
+            .message_sender
+            .to_owned()
+            .send(CoreBluetoothMessage::ConnectDevice {
+                peripheral_uuid: self.shared.uuid,
+                future: fut_state,
+                require_connected,
+            })
+            .await?;
+        let reply = fut.await;
+        cancel_guard.disarm();
+        match reply {
+            CoreBluetoothReply::Connected => {
+                self.shared
+                    .mtu
+                    .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
+            }
+            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
+            _ => panic!("Shouldn't get anything but connected or err!"),
+        }
+        trace!("Device connected!");
+        Ok(())
     }
 }
 
@@ -974,34 +1142,7 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn connect(&self) -> Result<()> {
-        let fut = CoreBluetoothReplyFuture::default();
-        let fut_state = fut.get_state_clone();
-        let mut cancel_guard = ConnectCancelGuard {
-            peripheral_uuid: self.shared.uuid,
-            future: Some(fut_state.clone()),
-            sender: self.shared.message_sender.clone(),
-        };
-        self.shared
-            .message_sender
-            .to_owned()
-            .send(CoreBluetoothMessage::ConnectDevice {
-                peripheral_uuid: self.shared.uuid,
-                future: fut_state,
-            })
-            .await?;
-        let reply = fut.await;
-        cancel_guard.disarm();
-        match reply {
-            CoreBluetoothReply::Connected => {
-                self.shared
-                    .mtu
-                    .store(api::DEFAULT_MTU_SIZE, std::sync::atomic::Ordering::Relaxed);
-            }
-            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
-            _ => panic!("Shouldn't get anything but connected or err!"),
-        }
-        trace!("Device connected!");
-        Ok(())
+        self.connect_inner(None).await
     }
 
     async fn disconnect(&self) -> Result<()> {
@@ -1083,24 +1224,12 @@ impl api::Peripheral for Peripheral {
     }
 
     async fn read(&self, characteristic: &Characteristic) -> Result<Vec<u8>> {
-        let fut = CoreBluetoothReplyFuture::default();
-        self.shared
-            .message_sender
-            .to_owned()
-            .send(CoreBluetoothMessage::ReadValue {
-                peripheral_uuid: self.shared.uuid,
-                service_uuid: characteristic.service_uuid,
-                characteristic_uuid: characteristic.uuid,
-                future: fut.get_state_clone(),
-            })
-            .await?;
-        match fut.await {
-            CoreBluetoothReply::ReadResult(chars) => Ok(chars),
-            CoreBluetoothReply::Err(msg) => return Err(Error::RuntimeError(msg)),
-            _ => {
-                panic!("Shouldn't get anything but read result!");
-            }
-        }
+        self.read_characteristic(CharacteristicReadTarget::Legacy(
+            characteristic.service_uuid,
+            characteristic.uuid,
+        ))
+        .await
+        .map(|(_, bytes)| bytes)
     }
 
     async fn subscribe(&self, characteristic: &Characteristic) -> Result<()> {

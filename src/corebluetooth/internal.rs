@@ -9,7 +9,9 @@
 // multiple), see https://forums.developer.apple.com/thread/20810
 
 use super::{
-    central_delegate::{CentralDelegate, CentralDelegateEvent},
+    central_delegate::{
+        CentralDelegate, CentralDelegateEvent, CharacteristicValueUpdate, UniqueRead,
+    },
     ffi,
     future::{BtlePlugFuture, BtlePlugFutureStateShared},
     peripheral::Peripheral,
@@ -31,7 +33,10 @@ use futures::sink::SinkExt;
 use futures::stream::{Fuse, StreamExt};
 use log::{debug, error, trace, warn};
 use objc2::{AnyThread, msg_send};
-use objc2::{rc::Retained, runtime::AnyObject};
+use objc2::{
+    rc::{Retained, Weak as ObjcWeak},
+    runtime::AnyObject,
+};
 use objc2_core_bluetooth::{
     CBCentralManager, CBCentralManagerScanOptionAllowDuplicatesKey, CBCharacteristic,
     CBCharacteristicProperties, CBCharacteristicWriteType, CBDescriptor, CBManager,
@@ -45,7 +50,11 @@ use std::{
     future::Future,
     ops::Deref,
     pin::pin,
-    sync::Arc,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
 use tokio::runtime;
@@ -54,6 +63,8 @@ use uuid::Uuid;
 /// ATT Write Command PDUs reserve one byte for the opcode and two bytes for
 /// the attribute handle (Bluetooth Core Specification, Vol 3, Part F, 3.4.5.3).
 const ATT_WRITE_COMMAND_HEADER_LEN: usize = 3;
+const BATTERY_SERVICE: Uuid = Uuid::from_u128(0x0000180f_0000_1000_8000_00805f9b34fb);
+const BATTERY_LEVEL: Uuid = Uuid::from_u128(0x00002a19_0000_1000_8000_00805f9b34fb);
 
 fn maximum_write_value_length_to_att_mtu(maximum_write_value_length: usize) -> Result<u16, String> {
     if maximum_write_value_length == 0 {
@@ -98,12 +109,39 @@ impl DescriptorInternal {
     }
 }
 
+#[derive(Debug)]
+struct PendingCharacteristicRead {
+    characteristic: ObjcWeak<CBCharacteristic>,
+    reply: CharacteristicReadReply,
+}
+
+#[derive(Debug)]
+enum CharacteristicReadReply {
+    Legacy(CoreBluetoothReplyStateShared),
+    Unique(Arc<UniqueRead>),
+}
+
+impl PendingCharacteristicRead {
+    fn matches(&self, characteristic: &CBCharacteristic) -> bool {
+        self.characteristic
+            .load()
+            .is_some_and(|target| ptr::eq(&*target, characteristic))
+    }
+
+    fn complete(self, reply: CoreBluetoothReply) {
+        match self.reply {
+            CharacteristicReadReply::Legacy(future) => future.lock().unwrap().set_reply(reply),
+            CharacteristicReadReply::Unique(read) => read.complete(reply),
+        }
+    }
+}
+
 struct CharacteristicInternal {
     pub characteristic: Retained<CBCharacteristic>,
     pub uuid: Uuid,
     pub properties: CharPropFlags,
     pub descriptors: HashMap<Uuid, DescriptorInternal>,
-    pub read_future_state: VecDeque<CoreBluetoothReplyStateShared>,
+    pub read_future_state: VecDeque<PendingCharacteristicRead>,
     pub write_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     // Invariant: the head is the sole notification request submitted to
     // CoreBluetooth; the tail has not been sent yet. Callbacks do not
@@ -152,11 +190,19 @@ impl CharacteristicInternal {
         }
     }
 
+    fn queue_read(&mut self, reply: CharacteristicReadReply) {
+        self.read_future_state.push_back(PendingCharacteristicRead {
+            characteristic: ObjcWeak::from(&self.characteristic),
+            reply,
+        });
+    }
+
     fn drain_pending_operations(&mut self, error: &CoreBluetoothReply) {
-        for queue in [&mut self.read_future_state, &mut self.write_future_state] {
-            for state in queue.drain(..) {
-                state.lock().unwrap().set_reply(error.clone());
-            }
+        for pending in self.read_future_state.drain(..) {
+            pending.complete(error.clone());
+        }
+        for state in self.write_future_state.drain(..) {
+            state.lock().unwrap().set_reply(error.clone());
         }
         // Drains the submitted head along with the unsent tail; no further
         // request is submitted afterwards.
@@ -220,6 +266,7 @@ struct PendingNotificationRequest {
 pub enum CoreBluetoothReply {
     AdapterState(CBManagerState),
     ReadResult(Vec<u8>),
+    BatterySample(u64, Vec<u8>),
     ReadRssi(i16),
     Connected,
     ServicesDiscovered(BTreeSet<Service>, u16),
@@ -288,6 +335,12 @@ fn queue_write_without_response(
     queue.push_back(pending);
 }
 
+struct BatteryInterest {
+    id: u64,
+    level: Retained<CBCharacteristic>,
+    events: Option<tokio::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+}
+
 struct PeripheralInternal {
     pub peripheral: Retained<CBPeripheral>,
     services: HashMap<Uuid, ServiceInternal>,
@@ -299,6 +352,8 @@ struct PeripheralInternal {
     pub read_rssi_future_state: VecDeque<CoreBluetoothReplyStateShared>,
     pub write_without_response_queue: VecDeque<PendingWriteWithoutResponse>,
     pub cancelling_connect: bool,
+    battery_interest: Option<BatteryInterest>,
+    battery_sequence: u64,
 }
 
 impl Debug for PeripheralInternal {
@@ -339,6 +394,8 @@ impl PeripheralInternal {
             read_rssi_future_state: VecDeque::with_capacity(4),
             write_without_response_queue: VecDeque::new(),
             cancelling_connect: false,
+            battery_interest: None,
+            battery_sequence: 0,
         }
     }
 
@@ -613,6 +670,7 @@ impl PeripheralInternal {
     }
 
     pub fn confirm_disconnect(&mut self) {
+        self.battery_interest = None;
         self.drain_pending_operations("Device disconnected");
     }
 
@@ -673,6 +731,30 @@ impl PeripheralInternal {
             self.complete_connect(CoreBluetoothReply::Err(error));
         }
         was_cancelling && self.start_deferred_connect()
+    }
+
+    fn queue_connect(
+        &mut self,
+        future: CoreBluetoothReplyStateShared,
+        require_connected: Option<impl FnOnce() -> bool>,
+    ) -> bool {
+        if let Some(eligible) = require_connected {
+            if self.cancelling_connect
+                || !self.connected_future_state.is_empty()
+                || !self.disconnected_future_state.is_empty()
+                || !eligible()
+            {
+                future.lock().unwrap().set_reply(CoreBluetoothReply::Err(
+                    "System Bluetooth link unavailable for attachment".into(),
+                ));
+                return false;
+            }
+        } else if self.cancelling_connect {
+            self.deferred_connect_future_state.push_back(future);
+            return false;
+        }
+        self.connected_future_state.push_back(future);
+        true
     }
 
     fn start_deferred_connect(&mut self) -> bool {
@@ -746,17 +828,303 @@ impl PeripheralInternal {
         self.read_rssi_future_state.push_back(fut);
     }
 
-    fn discover_services(&mut self, fut: CoreBluetoothReplyStateShared) {
-        if unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
+    fn discover_services(
+        &mut self,
+        delegate: &CentralDelegate,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
+        self.retire_battery_interest();
+        if delegate.discover_services(&self.peripheral) {
+            self.services_discovered_future_state.push_back(fut);
+        } else {
+            fut.lock()
+                .unwrap()
+                .set_reply(CoreBluetoothReply::NotConnected);
+        }
+    }
+
+    fn read_value(
+        &mut self,
+        delegate: &CentralDelegate,
+        target: CharacteristicReadTarget,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
+        let (service_uuid, characteristic_uuid) = match target {
+            CharacteristicReadTarget::Legacy(service, characteristic)
+            | CharacteristicReadTarget::Unique(service, characteristic) => {
+                (service, characteristic)
+            }
+            CharacteristicReadTarget::SystemBattery => (BATTERY_SERVICE, BATTERY_LEVEL),
+        };
+        let unique = !matches!(target, CharacteristicReadTarget::Legacy(..));
+        if unique && unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
             fut.lock()
                 .unwrap()
                 .set_reply(CoreBluetoothReply::NotConnected);
             return;
         }
-        trace!("Discovering services!");
-        self.services_discovered_future_state.push_back(fut);
-        // This will trigger the delegate_peripheral_diddiscoverservices in central_delegate.rs
-        unsafe { self.peripheral.discoverServices(None) };
+        let Some(service) = self.services.get_mut(&service_uuid) else {
+            complete_missing(fut, "Service");
+            return;
+        };
+        if matches!(target, CharacteristicReadTarget::SystemBattery)
+            && (!service.discovered || service.undiscovered_characteristics != 0)
+        {
+            fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
+                "Battery Service discovery is not complete".into(),
+            ));
+            return;
+        }
+        let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid) else {
+            complete_missing(fut, "Characteristic");
+            return;
+        };
+        trace!("Reading value!");
+        let reply = if unique {
+            characteristic.read_future_state.retain(|pending| {
+                !matches!(&pending.reply, CharacteristicReadReply::Unique(read) if read.is_retired())
+                    || pending.characteristic.load().is_some()
+            });
+            let previous_generations =
+                characteristic
+                    .read_future_state
+                    .iter()
+                    .filter_map(|pending| match &pending.reply {
+                        CharacteristicReadReply::Unique(read)
+                            if pending.matches(&characteristic.characteristic) =>
+                        {
+                            Some(&read.generation)
+                        }
+                        _ => None,
+                    });
+            let Some(read) = delegate.dispatch_unique_read(
+                &self.peripheral,
+                (service_uuid, &service.cbservice),
+                (characteristic_uuid, &characteristic.characteristic),
+                &fut,
+                previous_generations,
+            ) else {
+                fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(format!(
+                    "No uniquely discovered readable characteristic {characteristic_uuid} in service {service_uuid}; current discovery required"
+                )));
+                return;
+            };
+            CharacteristicReadReply::Unique(read)
+        } else {
+            unsafe {
+                self.peripheral
+                    .readValueForCharacteristic(&characteristic.characteristic)
+            };
+            CharacteristicReadReply::Legacy(fut)
+        };
+        characteristic.queue_read(reply);
+    }
+
+    async fn on_characteristic_read(
+        &mut self,
+        delegate: &CentralDelegate,
+        update: CharacteristicValueUpdate,
+    ) {
+        let service_uuid = update.service_uuid;
+        let characteristic_uuid = update.characteristic_uuid;
+        let Some(current_service) = self.services.get_mut(&service_uuid) else {
+            return;
+        };
+        let Some(current) = current_service
+            .characteristics
+            .get_mut(&characteristic_uuid)
+        else {
+            return;
+        };
+        let current_source = ptr::eq(&*update.peripheral, &*self.peripheral)
+            && ptr::eq(&*update.service, &*current_service.cbservice)
+            && ptr::eq(&*update.characteristic, &*current.characteristic);
+        let is_battery_level =
+            service_uuid == BATTERY_SERVICE && characteristic_uuid == BATTERY_LEVEL;
+        let qualified_battery = is_battery_level
+            && current_service.discovered
+            && current_source
+            && delegate.is_current_unique_value_update(&update);
+        let CharacteristicValueUpdate {
+            characteristic,
+            generation,
+            data,
+            error,
+            ..
+        } = update;
+        let reads = &mut current.read_future_state;
+        if qualified_battery {
+            reads.retain(|pending| {
+                !matches!(&pending.reply, CharacteristicReadReply::Legacy(future) if Arc::strong_count(future) == 1)
+            });
+        }
+        let legacy = || {
+            reads
+                .iter()
+                .position(|pending| matches!(pending.reply, CharacteristicReadReply::Legacy(_)))
+        };
+        let index = if reads
+            .iter()
+            .any(|pending| matches!(pending.reply, CharacteristicReadReply::Unique(_)))
+        {
+            // Prefer the actual source when strict reads share the queue with legacy reads.
+            reads
+                .iter()
+                .position(|pending| {
+                    pending.matches(&characteristic)
+                        && match &pending.reply {
+                            CharacteristicReadReply::Legacy(_) => true,
+                            CharacteristicReadReply::Unique(read) => {
+                                read.is_retired()
+                                    || (current_source
+                                        && generation.as_ref().is_some_and(|generation| {
+                                            Arc::ptr_eq(generation, &read.generation)
+                                        }))
+                            }
+                        }
+                })
+                .or_else(legacy)
+        } else {
+            legacy()
+        };
+        let pending = match index.and_then(|index| reads.remove(index)) {
+            Some(PendingCharacteristicRead {
+                reply: CharacteristicReadReply::Unique(ref read),
+                ..
+            }) if read.is_retired() => return,
+            // An abandoned read still owes a callback, but can no longer consume a battery sample.
+            Some(PendingCharacteristicRead {
+                reply: CharacteristicReadReply::Unique(ref read),
+                ..
+            }) if qualified_battery && read.is_abandoned() => None,
+            pending => pending,
+        };
+        if let Some(error) = error {
+            if let Some(pending) = pending {
+                pending.complete(CoreBluetoothReply::Err(error));
+            } else if qualified_battery {
+                self.retire_battery_interest();
+            }
+            return;
+        }
+        if qualified_battery {
+            self.battery_sequence += 1;
+        }
+        // CoreBluetooth uses the same callback for reads and notifications.
+        if let Some(pending) = pending {
+            pending.complete(if qualified_battery {
+                CoreBluetoothReply::BatterySample(self.battery_sequence, data)
+            } else {
+                CoreBluetoothReply::ReadResult(data)
+            });
+        } else if is_battery_level && let Some(interest) = &self.battery_interest {
+            if qualified_battery
+                && ptr::eq(&*interest.level, &*characteristic)
+                && let Some(events) = &interest.events
+            {
+                let _ = events.try_send((self.battery_sequence, data));
+            }
+        } else if let Err(error) = self
+            .event_sender
+            .send(PeripheralEventInternal::Notification(
+                characteristic_uuid,
+                service_uuid,
+                data,
+            ))
+            .await
+        {
+            error!("Error sending notification event: {}", error);
+        }
+    }
+
+    fn start_battery_interest(
+        &mut self,
+        delegate: &CentralDelegate,
+        id: u64,
+        events: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
+        if events.is_closed() || self.battery_interest.is_some() {
+            complete_missing(fut, "Unambiguous Battery Level subscription");
+            return;
+        }
+        let Some(service) = self
+            .services
+            .get(&BATTERY_SERVICE)
+            .filter(|service| service.discovered)
+        else {
+            complete_missing(fut, "Unambiguous Battery Level subscription");
+            return;
+        };
+        let Some(level) = service.characteristics.get(&BATTERY_LEVEL) else {
+            complete_missing(fut, "Unambiguous Battery Level subscription");
+            return;
+        };
+        if !level.properties.contains(CharPropFlags::NOTIFY)
+            || !level.notification_requests.is_empty()
+            || unsafe { level.characteristic.isNotifying() }
+        {
+            complete_missing(fut, "Unshared Battery Level notification interest");
+            return;
+        }
+        let (peripheral, service, level) = (
+            self.peripheral.clone(),
+            service.cbservice.clone(),
+            level.characteristic.clone(),
+        );
+        if !delegate.dispatch_unique_subscription(
+            &peripheral,
+            (BATTERY_SERVICE, &service),
+            (BATTERY_LEVEL, &level),
+            || {
+                self.battery_interest = Some(BatteryInterest {
+                    id,
+                    level: level.clone(),
+                    events: Some(events),
+                });
+                self.queue_notification_request(BATTERY_SERVICE, BATTERY_LEVEL, true, fut.clone());
+            },
+        ) {
+            complete_missing(fut, "Unambiguous Battery Level subscription");
+        }
+    }
+
+    fn stop_battery_interest(&mut self, id: u64, fut: CoreBluetoothReplyStateShared) {
+        let Some(interest) = self
+            .battery_interest
+            .as_mut()
+            .filter(|interest| interest.id == id)
+        else {
+            fut.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
+            return;
+        };
+        interest.events = None;
+        if unsafe { self.peripheral.state() } != CBPeripheralState::Connected {
+            self.battery_interest = None;
+            fut.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
+            return;
+        }
+        let level = self
+            .services
+            .get(&BATTERY_SERVICE)
+            .and_then(|service| service.characteristics.get(&BATTERY_LEVEL));
+        if level.is_some_and(|level| {
+            std::ptr::eq(&*level.characteristic, &*interest.level)
+                && !level
+                    .notification_requests
+                    .iter()
+                    .any(|request| !request.enabled)
+        }) {
+            self.queue_notification_request(BATTERY_SERVICE, BATTERY_LEVEL, false, fut);
+        } else {
+            complete_missing(fut, "Owned Battery Level subscription");
+        }
+    }
+
+    fn retire_battery_interest(&mut self) {
+        if let Some(id) = self.battery_interest.as_ref().map(|interest| interest.id) {
+            self.stop_battery_interest(id, CoreBluetoothReplyFuture::default().get_state_clone());
+        }
     }
 
     /// Queue a subscribe or unsubscribe request for one characteristic.
@@ -804,8 +1172,18 @@ impl PeripheralInternal {
         &mut self,
         service_uuid: Uuid,
         characteristic_uuid: Uuid,
+        native_characteristic: &CBCharacteristic,
         error: Option<String>,
     ) {
+        let managed_battery = service_uuid == BATTERY_SERVICE
+            && characteristic_uuid == BATTERY_LEVEL
+            && self.battery_interest.is_some();
+        if managed_battery
+            && let Some(interest) = &self.battery_interest
+            && !std::ptr::eq(&*interest.level, native_characteristic)
+        {
+            return;
+        }
         let Some(service) = self.services.get_mut(&service_uuid) else {
             return;
         };
@@ -815,6 +1193,9 @@ impl PeripheralInternal {
         let Some(request) = characteristic.notification_requests.pop_front() else {
             return;
         };
+        if managed_battery && error.is_none() && !request.enabled {
+            self.battery_interest = None;
+        }
         request.future.lock().unwrap().set_reply(match error {
             Some(error) => CoreBluetoothReply::Err(error),
             None => CoreBluetoothReply::Ok,
@@ -973,6 +1354,13 @@ impl Debug for CoreBluetoothInternal {
 }
 
 #[derive(Debug)]
+pub(crate) enum CharacteristicReadTarget {
+    Legacy(Uuid, Uuid),
+    Unique(Uuid, Uuid),
+    SystemBattery,
+}
+
+#[derive(Debug)]
 pub enum CoreBluetoothMessage {
     GetAdapterState {
         future: CoreBluetoothReplyStateShared,
@@ -984,6 +1372,7 @@ pub enum CoreBluetoothMessage {
     ConnectDevice {
         peripheral_uuid: Uuid,
         future: CoreBluetoothReplyStateShared,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
     },
     CancelConnect {
         peripheral_uuid: Uuid,
@@ -995,8 +1384,7 @@ pub enum CoreBluetoothMessage {
     },
     ReadValue {
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
+        target: CharacteristicReadTarget,
         future: CoreBluetoothReplyStateShared,
     },
     WriteValue {
@@ -1017,6 +1405,17 @@ pub enum CoreBluetoothMessage {
         peripheral_uuid: Uuid,
         service_uuid: Uuid,
         characteristic_uuid: Uuid,
+        future: CoreBluetoothReplyStateShared,
+    },
+    StartBatteryInterest {
+        peripheral_uuid: Uuid,
+        id: u64,
+        events: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
+        future: CoreBluetoothReplyStateShared,
+    },
+    StopBatteryInterest {
+        peripheral_uuid: Uuid,
+        id: u64,
         future: CoreBluetoothReplyStateShared,
     },
     IsConnected {
@@ -1171,10 +1570,7 @@ impl CoreBluetoothInternal {
             false
         };
         if dead {
-            error!("Removing CoreBluetooth peripheral {peripheral_uuid}: event receiver is gone");
-            if let Some(mut p) = self.peripherals.remove(&peripheral_uuid) {
-                p.drain_pending_operations("Peripheral event receiver is gone");
-            }
+            self.remove_dead_peripheral(peripheral_uuid);
         }
     }
 
@@ -1194,10 +1590,7 @@ impl CoreBluetoothInternal {
             false
         };
         if dead {
-            error!("Removing CoreBluetooth peripheral {peripheral_uuid}: event receiver is gone");
-            if let Some(mut p) = self.peripherals.remove(&peripheral_uuid) {
-                p.drain_pending_operations("Peripheral event receiver is gone");
-            }
+            self.remove_dead_peripheral(peripheral_uuid);
         }
     }
 
@@ -1212,10 +1605,15 @@ impl CoreBluetoothInternal {
             false
         };
         if dead {
-            error!("Removing CoreBluetooth peripheral {peripheral_uuid}: event receiver is gone");
-            if let Some(mut p) = self.peripherals.remove(&peripheral_uuid) {
-                p.drain_pending_operations("Peripheral event receiver is gone");
-            }
+            self.remove_dead_peripheral(peripheral_uuid);
+        }
+    }
+
+    fn remove_dead_peripheral(&mut self, peripheral_uuid: Uuid) {
+        error!("Removing CoreBluetooth peripheral {peripheral_uuid}: event receiver is gone");
+        if let Some(mut p) = self.peripherals.remove(&peripheral_uuid) {
+            self.delegate.invalidate_discovery(&p.peripheral);
+            p.drain_pending_operations("Peripheral event receiver is gone");
         }
     }
 
@@ -1229,6 +1627,7 @@ impl CoreBluetoothInternal {
             peripheral_uuid
         );
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
+            p.retire_battery_interest();
             let was_mid_round = p.remove_services(
                 &invalidated_services,
                 "Service invalidated; rediscovery required",
@@ -1463,69 +1862,6 @@ impl CoreBluetoothInternal {
             .get_mut(&descriptor_uuid)
     }
 
-    fn on_characteristic_notification_state_updated(
-        &mut self,
-        peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        error: Option<String>,
-    ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
-            peripheral.on_notification_state_updated(service_uuid, characteristic_uuid, error);
-        }
-    }
-
-    async fn on_characteristic_read(
-        &mut self,
-        peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
-        data: Vec<u8>,
-        error: Option<String>,
-    ) {
-        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid)
-            && let Some(service) = peripheral.services.get_mut(&service_uuid)
-            && let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid)
-        {
-            trace!("Got read event!");
-            if let Some(error) = error {
-                if let Some(state) = characteristic.read_future_state.pop_front() {
-                    state
-                        .lock()
-                        .unwrap()
-                        .set_reply(CoreBluetoothReply::Err(error));
-                }
-                return;
-            }
-
-            let mut data_clone = Vec::new();
-            for byte in data.iter() {
-                data_clone.push(*byte);
-            }
-            // Reads and notifications both return the same callback. If
-            // we're trying to do a read, we'll have a future we can
-            // fulfill. Otherwise, just treat the returned value as a
-            // notification and use the event system.
-            if !characteristic.read_future_state.is_empty() {
-                let state = characteristic.read_future_state.pop_front().unwrap();
-                state
-                    .lock()
-                    .unwrap()
-                    .set_reply(CoreBluetoothReply::ReadResult(data_clone));
-            } else if let Err(e) = peripheral
-                .event_sender
-                .send(PeripheralEventInternal::Notification(
-                    characteristic_uuid,
-                    service_uuid,
-                    data,
-                ))
-                .await
-            {
-                error!("Error sending notification event: {}", e);
-            }
-        }
-    }
-
     fn on_characteristic_written(
         &mut self,
         peripheral_uuid: Uuid,
@@ -1546,15 +1882,31 @@ impl CoreBluetoothInternal {
         }
     }
 
-    fn connect_peripheral(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
+    fn connect_peripheral(
+        &mut self,
+        peripheral_uuid: Uuid,
+        require_connected: Option<(Uuid, Arc<AtomicBool>)>,
+        fut: CoreBluetoothReplyStateShared,
+    ) {
         trace!("Trying to connect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
-            trace!("Connecting peripheral!");
-            if p.cancelling_connect {
-                p.deferred_connect_future_state.push_back(fut);
-            } else {
-                p.connected_future_state.push_back(fut);
-                unsafe { self.manager.connectPeripheral_options(&p.peripheral, None) };
+            let manager = &self.manager;
+            let eligible = require_connected.map(|(service, live)| {
+                move || {
+                    if !live.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    let services = NSArray::from_retained_slice(&[uuid_to_cbuuid(service)]);
+                    let matches =
+                        unsafe { manager.retrieveConnectedPeripheralsWithServices(&services) };
+                    matches.iter().any(|candidate| {
+                        let identifier = unsafe { candidate.identifier() };
+                        nsuuid_to_uuid(&identifier) == peripheral_uuid
+                    }) && live.load(Ordering::SeqCst)
+                }
+            });
+            if p.queue_connect(fut, eligible) {
+                unsafe { manager.connectPeripheral_options(&p.peripheral, None) };
             }
         } else {
             fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
@@ -1575,6 +1927,7 @@ impl CoreBluetoothInternal {
     fn disconnect_peripheral(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
         trace!("Trying to disconnect peripheral!");
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
+            self.delegate.invalidate_discovery(&p.peripheral);
             if p.should_complete_disconnect_immediately() {
                 fut.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
                 return;
@@ -1658,31 +2011,14 @@ impl CoreBluetoothInternal {
     fn read_value(
         &mut self,
         peripheral_uuid: Uuid,
-        service_uuid: Uuid,
-        characteristic_uuid: Uuid,
+        target: CharacteristicReadTarget,
         fut: CoreBluetoothReplyStateShared,
     ) {
         let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) else {
             complete_missing(fut, "Peripheral");
             return;
         };
-        let Some(service) = peripheral.services.get_mut(&service_uuid) else {
-            complete_missing(fut, "Service");
-            return;
-        };
-        let Some(characteristic) = service.characteristics.get_mut(&characteristic_uuid) else {
-            complete_missing(fut, "Characteristic");
-            return;
-        };
-        {
-            trace!("Reading value!");
-            unsafe {
-                peripheral
-                    .peripheral
-                    .readValueForCharacteristic(&characteristic.characteristic);
-            }
-            characteristic.read_future_state.push_back(fut);
-        }
+        peripheral.read_value(&self.delegate, target, fut);
     }
 
     fn subscribe(
@@ -1696,6 +2032,13 @@ impl CoreBluetoothInternal {
             complete_missing(fut, "Peripheral");
             return;
         };
+        if service_uuid == BATTERY_SERVICE
+            && characteristic_uuid == BATTERY_LEVEL
+            && peripheral.battery_interest.is_some()
+        {
+            complete_missing(fut, "Independent Battery Level subscription");
+            return;
+        }
         peripheral.queue_notification_request(service_uuid, characteristic_uuid, true, fut);
     }
 
@@ -1710,6 +2053,13 @@ impl CoreBluetoothInternal {
             complete_missing(fut, "Peripheral");
             return;
         };
+        if service_uuid == BATTERY_SERVICE
+            && characteristic_uuid == BATTERY_LEVEL
+            && peripheral.battery_interest.is_some()
+        {
+            complete_missing(fut, "Independent Battery Level subscription");
+            return;
+        }
         peripheral.queue_notification_request(service_uuid, characteristic_uuid, false, fut);
     }
 
@@ -1887,7 +2237,7 @@ impl CoreBluetoothInternal {
 
     fn discover_services(&mut self, peripheral_uuid: Uuid, fut: CoreBluetoothReplyStateShared) {
         if let Some(p) = self.peripherals.get_mut(&peripheral_uuid) {
-            p.discover_services(fut);
+            p.discover_services(&self.delegate, fut);
         } else {
             fut.lock().unwrap().set_reply(CoreBluetoothReply::Err(
                 "Peripheral no longer available".into(),
@@ -1948,6 +2298,9 @@ impl CoreBluetoothInternal {
             let peripheral_name = unsafe { peripheral.name() };
             let local_name = peripheral_name.map(|name| name.to_string());
             let event_receiver = if let Some(existing) = self.peripherals.get_mut(&uuid) {
+                if !std::ptr::eq(&*existing.peripheral, &*peripheral) {
+                    self.delegate.invalidate_discovery(&existing.peripheral);
+                }
                 existing.peripheral = peripheral;
                 None
             } else {
@@ -2017,15 +2370,18 @@ impl CoreBluetoothInternal {
                         peripheral_uuid,
                         service_uuid,
                         characteristic_uuid,
+                        native_characteristic,
                         error,
-                     } => self.on_characteristic_notification_state_updated(peripheral_uuid, service_uuid, characteristic_uuid, error),
-                    CentralDelegateEvent::CharacteristicNotified{
-                        peripheral_uuid,
-                        service_uuid,
-                        characteristic_uuid,
-                        data,
-                        error,
-                     } => self.on_characteristic_read(peripheral_uuid, service_uuid,characteristic_uuid, data, error).await,
+                    } => {
+                        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
+                            peripheral.on_notification_state_updated(service_uuid, characteristic_uuid, &native_characteristic, error);
+                        }
+                    }
+                    CentralDelegateEvent::CharacteristicNotified(update) => {
+                        if let Some(peripheral) = self.peripherals.get_mut(&update.peripheral_uuid) {
+                            peripheral.on_characteristic_read(&self.delegate, update).await;
+                        }
+                    }
                     CentralDelegateEvent::CharacteristicWritten{
                         peripheral_uuid,
                         service_uuid,
@@ -2078,9 +2434,9 @@ impl CoreBluetoothInternal {
                     },
                     CoreBluetoothMessage::StartScanning{filter} => self.start_discovery(filter),
                     CoreBluetoothMessage::StopScanning => self.stop_discovery(),
-                    CoreBluetoothMessage::ConnectDevice{peripheral_uuid, future} => {
+                    CoreBluetoothMessage::ConnectDevice{peripheral_uuid, future, require_connected} => {
                         trace!("got connectdevice msg!");
-                        self.connect_peripheral(peripheral_uuid, future);
+                        self.connect_peripheral(peripheral_uuid, require_connected, future);
                     }
                     CoreBluetoothMessage::CancelConnect{peripheral_uuid, future} => {
                         self.cancel_connect(peripheral_uuid, future);
@@ -2088,8 +2444,8 @@ impl CoreBluetoothInternal {
                     CoreBluetoothMessage::DisconnectDevice{peripheral_uuid, future} => {
                         self.disconnect_peripheral(peripheral_uuid, future);
                     }
-                    CoreBluetoothMessage::ReadValue{peripheral_uuid, service_uuid,characteristic_uuid, future} => {
-                        self.read_value(peripheral_uuid, service_uuid,characteristic_uuid, future)
+                    CoreBluetoothMessage::ReadValue{peripheral_uuid, target, future} => {
+                        self.read_value(peripheral_uuid, target, future)
                     }
                     CoreBluetoothMessage::WriteValue{
                         peripheral_uuid,service_uuid,
@@ -2103,6 +2459,20 @@ impl CoreBluetoothInternal {
                     }
                     CoreBluetoothMessage::Unsubscribe{peripheral_uuid, service_uuid,characteristic_uuid, future} => {
                         self.unsubscribe(peripheral_uuid, service_uuid,characteristic_uuid, future)
+                    }
+                    CoreBluetoothMessage::StartBatteryInterest { peripheral_uuid, id, events, future } => {
+                        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
+                            peripheral.start_battery_interest(&self.delegate, id, events, future);
+                        } else {
+                            complete_missing(future, "Peripheral");
+                        }
+                    }
+                    CoreBluetoothMessage::StopBatteryInterest { peripheral_uuid, id, future } => {
+                        if let Some(peripheral) = self.peripherals.get_mut(&peripheral_uuid) {
+                            peripheral.stop_battery_interest(id, future);
+                        } else {
+                            future.lock().unwrap().set_reply(CoreBluetoothReply::Ok);
+                        }
                     }
                     CoreBluetoothMessage::IsConnected{peripheral_uuid, future} => {
                         self.is_connected(peripheral_uuid, future);
@@ -2127,6 +2497,7 @@ impl CoreBluetoothInternal {
                         self.retrieve_peripherals(options, future).await
                     }
                     CoreBluetoothMessage::ClearPeripherals { future } => {
+                        self.delegate.clear_discovery_evidence();
                         for p in self.peripherals.values_mut() {
                             // Best-effort: the resulting disconnect callback,
                             // if any, will find no tracked peripheral and be
