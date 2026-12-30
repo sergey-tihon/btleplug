@@ -2,8 +2,10 @@ use super::*;
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
+#[path = "unique_read_tests.rs"]
+mod unique_read_tests;
 use futures::StreamExt;
-use objc2::{DefinedClass, define_class};
+use objc2::{DefinedClass, Message, define_class};
 use objc2_core_bluetooth::{
     CBAdvertisementDataManufacturerDataKey, CBAttributePermissions, CBCentralManagerDelegate,
     CBMutableCharacteristic, CBMutableDescriptor, CBMutableService, CBPeripheralDelegate,
@@ -30,6 +32,8 @@ struct TestPeripheralState {
     write_without_response_calls: Mutex<Vec<Vec<u8>>>,
     read_rssi_calls: AtomicUsize,
     discover_services_calls: AtomicUsize,
+    services: Mutex<Option<Retained<NSArray<CBService>>>>,
+    read_value_calls: Mutex<Vec<Retained<CBCharacteristic>>>,
 }
 
 define_class!(
@@ -115,6 +119,22 @@ define_class!(
                 .discover_services_calls
                 .fetch_add(1, Ordering::SeqCst);
         }
+
+        #[unsafe(method_id(services))]
+        fn services(&self) -> Option<Retained<NSArray<CBService>>> {
+            self.ivars().services.lock().unwrap().clone()
+        }
+
+        #[unsafe(method(discoverCharacteristics:forService:))]
+        fn discover_characteristics(&self, _uuids: Option<&NSArray<CBUUID>>, _service: &CBService) {}
+
+        #[unsafe(method(discoverDescriptorsForCharacteristic:))]
+        fn discover_descriptors(&self, _characteristic: &CBCharacteristic) {}
+
+        #[unsafe(method(readValueForCharacteristic:))]
+        fn read_value(&self, characteristic: &CBCharacteristic) {
+            self.ivars().read_value_calls.lock().unwrap().push(characteristic.retain());
+        }
     }
 );
 
@@ -128,6 +148,8 @@ impl TestPeripheral {
             write_without_response_calls: Mutex::new(Vec::new()),
             read_rssi_calls: AtomicUsize::new(0),
             discover_services_calls: AtomicUsize::new(0),
+            services: Mutex::new(None),
+            read_value_calls: Mutex::new(Vec::new()),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -400,9 +422,9 @@ async fn characteristic_discovery_error_preserves_pending_characteristic_read() 
     let mut characteristic_internal = CharacteristicInternal::new(characteristic);
     characteristic_internal.discovered = true;
     let mut pending_read = CoreBluetoothReplyFuture::default();
-    characteristic_internal
-        .read_future_state
-        .push_back(pending_read.get_state_clone());
+    characteristic_internal.queue_read(CharacteristicReadReply::Legacy(
+        pending_read.get_state_clone(),
+    ));
     let service = unsafe {
         CBMutableService::initWithType_primary(
             CBMutableService::alloc(),
@@ -1698,8 +1720,9 @@ async fn rediscovery_preserves_pending_characteristic_read() {
         .characteristics
         .get_mut(&characteristic_uuid)
         .unwrap()
-        .read_future_state
-        .push_back(read_future.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(
+            read_future.get_state_clone(),
+        ));
 
     // Re-discovery hands back a new CBService object for the same UUID.
     let rediscovered_service = unsafe {
@@ -1734,10 +1757,7 @@ async fn rediscovery_preserves_pending_characteristic_read() {
         .read_future_state
         .pop_front()
         .expect("preserved read future");
-    state
-        .lock()
-        .unwrap()
-        .set_reply(CoreBluetoothReply::ReadResult(vec![1, 2, 3]));
+    state.complete(CoreBluetoothReply::ReadResult(vec![1, 2, 3]));
     let reply = tokio::time::timeout(Duration::from_secs(1), read_future)
         .await
         .expect("preserved read future never completed");
@@ -1797,8 +1817,9 @@ async fn rediscovery_errors_pending_read_of_removed_service() {
         .characteristics
         .get_mut(&characteristic_uuid)
         .unwrap()
-        .read_future_state
-        .push_back(read_future.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(
+            read_future.get_state_clone(),
+        ));
 
     let remaining_service = unsafe {
         CBMutableService::initWithType_primary(
@@ -1857,8 +1878,7 @@ async fn drain_pending_operations_errors_service_and_characteristic_queues() {
     let char_read = CoreBluetoothReplyFuture::default();
     let char_write = CoreBluetoothReplyFuture::default();
     characteristic_internal
-        .read_future_state
-        .push_back(char_read.get_state_clone());
+        .queue_read(CharacteristicReadReply::Legacy(char_read.get_state_clone()));
     characteristic_internal
         .write_future_state
         .push_back(char_write.get_state_clone());
@@ -1926,9 +1946,7 @@ async fn set_characteristics_removes_one_while_preserving_another() {
     let kept_read = CoreBluetoothReplyFuture::default();
     let mut kept_characteristic = CharacteristicInternal::new(make_characteristic(kept_uuid));
     kept_characteristic.discovered = true;
-    kept_characteristic
-        .read_future_state
-        .push_back(kept_read.get_state_clone());
+    kept_characteristic.queue_read(CharacteristicReadReply::Legacy(kept_read.get_state_clone()));
 
     internal.services.insert(
         service_uuid,
@@ -2007,9 +2025,9 @@ async fn remove_services_errors_only_the_invalidated_services() {
             ),
         )
     });
-    removed_characteristic
-        .read_future_state
-        .push_back(removed_read.get_state_clone());
+    removed_characteristic.queue_read(CharacteristicReadReply::Legacy(
+        removed_read.get_state_clone(),
+    ));
     internal.services.insert(
         removed_uuid,
         ServiceInternal {
@@ -3071,6 +3089,8 @@ async fn on_connect_dispatches_device_connected_before_completing_waiter() {
 async fn disconnected_peripheral_does_not_hang_disconnect_read_rssi_or_discover_services() {
     let peripheral_uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd);
     let (peripheral, mut internal) = new_test_internal(peripheral_uuid);
+    let (sender, _receiver) = mpsc::channel(1);
+    let delegate = CentralDelegate::new(sender);
 
     // Disconnected with no pending connect completes disconnect immediately.
     peripheral.set_state(CBPeripheralState::Disconnected);
@@ -3107,7 +3127,7 @@ async fn disconnected_peripheral_does_not_hang_disconnect_read_rssi_or_discover_
         assert!(internal.read_rssi_future_state.is_empty());
 
         let discover_fut = CoreBluetoothReplyFuture::default();
-        internal.discover_services(discover_fut.get_state_clone());
+        internal.discover_services(&delegate, discover_fut.get_state_clone());
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), discover_fut).await,
             Ok(CoreBluetoothReply::NotConnected)
@@ -3125,7 +3145,7 @@ async fn disconnected_peripheral_does_not_hang_disconnect_read_rssi_or_discover_
     assert_pending(&mut rssi_fut, "connected read_rssi waits for callback").await;
 
     let mut discover_fut = CoreBluetoothReplyFuture::default();
-    internal.discover_services(discover_fut.get_state_clone());
+    internal.discover_services(&delegate, discover_fut.get_state_clone());
     assert_eq!(peripheral.discover_services_calls(), 1);
     assert_eq!(internal.services_discovered_future_state.len(), 1);
     assert_pending(
